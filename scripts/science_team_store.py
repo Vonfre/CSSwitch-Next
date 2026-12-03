@@ -513,7 +513,9 @@ class TeamStore:
         for parent in parent_manifests:
             target = Path(temp) / (parent['revision'] + '.bundle')
             self.verified_get(metadata['project'], parent['revision'], 'history.bundle', parent['git'], target, MAX_BUNDLE)
-            git('-c', 'fetch.fsckObjects=true', '-c', 'protocol.file.allow=always', 'fetch', '--no-tags',
+            # A detached maintenance process could still be writing when the temporary repo is removed.
+            git('-c', 'fetch.fsckObjects=true', '-c', 'protocol.file.allow=always',
+                '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--no-tags',
                 str(target), 'refs/heads/snapshot:refs/parents/' + parent['revision'])
             commit = git('rev-parse', 'refs/parents/' + parent['revision'])
             if commit != parent['git_commit']:

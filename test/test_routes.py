@@ -198,14 +198,13 @@ class GatewayIntegration(unittest.TestCase):
         threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.upstream.server_port}"
         cls.config = cls.root / "config.json"
-        cls.usage = cls.root / "usage.jsonl"
         cls.write_config("chat")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
         cls.log = open(cls.root / "proxy.log", "w")
         cls.process = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve().parents[1] / "proxy/csswitch_proxy.py"),
-            "--config", str(cls.config), "--usage-file", str(cls.usage), "--port", str(cls.port)],
+            "--config", str(cls.config), "--port", str(cls.port)],
             env={**os.environ, "CSSWITCH_AUTH_TOKEN": "test-path-secret"}, stdout=cls.log, stderr=cls.log)
         for _ in range(50):
             try:
@@ -287,11 +286,13 @@ class GatewayIntegration(unittest.TestCase):
             self.assertNotIn("inbound-key", json.dumps(headers))
             supplied = headers.get("X-Api-Key") if id == "native" else headers.get("Authorization")
             self.assertIn("test-key-" + id, supplied)
-        entries = [json.loads(s) for s in self.usage.read_text().splitlines()]
-        self.assertTrue(all(e["ok"] for e in entries))
-        self.assertTrue(all(e["input_tokens"] == 11 and e["output_tokens"] == 5 for e in entries))
-        if os.name != 'nt': self.assertEqual(os.stat(self.usage).st_mode & 0o777, 0o600)
-        self.assertNotIn("test-key", self.usage.read_text())
+            events = [json.loads(line[5:]) for line in text.splitlines() if line.startswith('data:')]
+            token_counts = {}
+            for event in events:
+                token_counts.update(event.get('message', {}).get('usage', {}))
+                token_counts.update(event.get('usage', {}))
+            self.assertEqual((token_counts['input_tokens'], token_counts['output_tokens']), (11, 5))
+        self.assertFalse((self.root / 'usage.jsonl').exists())
 
     def test_mixed_protocol_roles_stream_nonstream_and_credentials(self):
         self.write_config('chat', {'quality_protocol': 'responses', 'fast_protocol': 'anthropic',
@@ -314,12 +315,6 @@ class GatewayIntegration(unittest.TestCase):
                 self.assertEqual('input' in body, protocol == 'responses')
                 if stream and protocol != 'anthropic':
                     self.assertIn('input_json_delta', result)
-        for _ in range(30):
-            entries = [json.loads(line) for line in self.usage.read_text().splitlines()]
-            if entries[-1].get('model') == 'quality-chat':
-                break
-            time.sleep(.01)
-        self.assertEqual(entries[-1]['protocol'], 'responses')
 
     def test_independent_native_models_use_exact_protocols_and_hot_reload(self):
         entries = [

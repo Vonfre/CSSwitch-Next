@@ -57,6 +57,19 @@ class TranslationTests(unittest.TestCase):
                 with self.subTest(texts=texts), self.assertRaises(translation.TranslationError): self.service.translate(texts)
         request.assert_not_called()
 
+    def test_existing_translator_follows_mode_changes_without_erasing_preferences(self):
+        self.assertEqual(self.service.state(), (True, True))
+        self.cfg['mode'] = 'official'
+        self.save()
+        self.assertEqual(self.service.state(), (False, False))
+        with patch.object(self.service, 'request') as request:
+            with self.assertRaises(translation.TranslationError):
+                self.service.translate(['Show archived sessions'])
+            request.assert_not_called()
+        self.cfg['mode'] = 'proxy'
+        self.save()
+        self.assertEqual(self.service.state(), (True, True))
+
     def test_failure_backoff_is_shared_and_does_not_cache_failed_result(self):
         with patch.object(self.service, 'request', side_effect=RuntimeError('PRIVATE-KEY upstream body')) as request:
             for _ in range(2):
@@ -75,7 +88,7 @@ class TranslationTests(unittest.TestCase):
                 return io.BytesIO(json.dumps([{'translations':[{'text':'显示已归档的会话'}]}]).encode())
         self.assertEqual(translatejs_edge.translate(['Show archived sessions'], Opener()), ['显示已归档的会话'])
 
-    def test_api_uses_default_model_ignores_retired_fast_and_records_no_prompt(self):
+    def test_api_uses_default_model_without_writing_request_history(self):
         self.cfg['science_zh_engine'] = 'api'; self.save()
         class Opener:
             def open(inner, req, timeout):
@@ -88,9 +101,7 @@ class TranslationTests(unittest.TestCase):
         with patch.object(translation.urllib.request, 'build_opener', return_value=Opener()):
             result = self.service.translate(['Show archived sessions'])
         self.assertEqual(result['translations']['Show archived sessions'], '显示已归档的会话')
-        journal = (self.config.parent/'usage.jsonl').read_text()
-        self.assertIn('default-model', journal); self.assertNotIn('fast-model', journal)
-        self.assertNotIn('Show archived sessions', journal); self.assertNotIn('PRIVATE-KEY', journal)
+        self.assertFalse((self.config.parent / 'usage.jsonl').exists())
 
     def test_invalid_ai_output_never_enters_cache(self):
         self.cfg['science_zh_engine'] = 'api'; self.save()

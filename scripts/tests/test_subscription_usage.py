@@ -3,6 +3,7 @@ import io
 import json
 import sys
 from pathlib import Path
+import threading
 import time
 import unittest
 import urllib.error
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_science_native_switch as native_tests
 from subscription_store import private_write
-from subscription_usage import UsageService, UsageError, normalize, USAGE_URL, TOKEN_URL, try_lock
+from subscription_usage import RecoveryUsageRefresh, UsageService, UsageError, normalize, USAGE_URL, TOKEN_URL, try_lock
 
 PAYLOAD = {'five_hour': {'utilization': 32.5, 'resets_at': '2026-11-10T03:00:00Z'},
            'seven_day': {'utilization': 80, 'resets_at': '2026-11-16T03:00:00Z'}}
@@ -120,6 +121,92 @@ class QuotaTests(unittest.TestCase):
                 self.service.refresh_inactive(ident, account)
         self.assertEqual(error.exception.status, 'busy')
         self.requester.assert_not_called()
+
+    def set_old_cooldowns(self, *ids):
+        with self.fixture.store.locked():
+            state = self.fixture.store.read()
+            for ident in ids:
+                state['accounts'][ident].update(last_status=429, cooldown_until=time.time() + 3600)
+            self.fixture.store.write(state)
+
+    def test_recovery_queries_only_requested_eligible_accounts_and_reuses_fresh_quota(self):
+        first, second = self.fixture.ids
+        self.set_old_cooldowns(first)
+        self.service.refresh(recovery_ids=[second])
+        self.requester.assert_not_called()
+        self.service.refresh(recovery_ids=[first, second])
+        self.service.refresh(recovery_ids=[first, second])
+        self.requester.assert_called_once_with(USAGE_URL, token='native-original')
+        self.assertEqual(self.service.cache()[first]['status'], 'ok')
+        self.assertNotIn(second, self.service.cache())
+
+    def test_recovery_batches_only_uncached_accounts_and_respects_query_backoff_after_switch(self):
+        ids = list(self.fixture.ids)
+        for i in range(2):
+            ids.append(self.fixture.store.add({'account_uuid': 'extra-' + str(i), 'org_uuid': 'org',
+                'email': 'test@example.test', 'access_token': 'extra', 'expires_at': time.time() + 3600}))
+        self.set_old_cooldowns(*ids)
+        cached = {ids[0]: {'status': 'rate_limited', 'retry_at': time.time() + 360, 'windows': []},
+                  '_revision': self.fixture.store.snapshot()['revision'] - 1}
+        private_write(self.service.path, json.dumps(cached).encode())
+        self.service.refresh(recovery_ids=ids)
+        self.assertEqual(self.requester.call_count, 2)
+        self.assertEqual(self.service.cache()[ids[0]], cached[ids[0]])
+        self.assertNotIn(ids[3], self.service.cache())
+        self.service.refresh(recovery_ids=ids)
+        self.assertEqual(self.requester.call_count, 3)
+        self.assertEqual(self.service.cache()[ids[3]]['status'], 'ok')
+
+    def test_recovery_rechecks_after_quota_resets_and_neutral_probe_results(self):
+        first, second = self.fixture.ids
+        self.set_old_cooldowns(first, second)
+        now = time.time()
+        with self.fixture.store.locked():
+            state = self.fixture.store.read()
+            account = state['accounts'][second]
+            account['legacy_probe'] = {'until': account['cooldown_until'], 'rejected_at': now - 65, 'retry_at': now - 5}
+            self.fixture.store.write(state)
+        entry = {'status': 'ok', 'retry_at': 0, 'fetched_at': now - 130, 'windows': []}
+        cached = {first: {**entry, 'windows': [{'resets_at': now - 10}]}, second: entry}
+        private_write(self.service.path, json.dumps(cached).encode())
+        self.service.refresh(recovery_ids=[first, second])
+        self.assertEqual(self.requester.call_count, 2)
+        self.assertGreater(self.service.cache()[second]['fetched_at'], now)
+
+    def test_quota_endpoint_retry_after_extends_past_usage_cache_ttl(self):
+        first = self.fixture.ids[0]
+        self.set_old_cooldowns(first)
+        self.requester.side_effect = urllib.error.HTTPError(USAGE_URL, 429, '', {'Retry-After': '7200'}, io.BytesIO())
+        self.service.refresh(recovery_ids=[first])
+        cached = self.service.cache()[first]
+        self.assertGreaterEqual(cached['retry_at'], cached['checked_at'] + 7200)
+        self.service.refresh(recovery_ids=[first])
+        self.requester.assert_called_once()
+
+    def test_concurrent_recovery_joins_pending_query_and_callers_have_a_deadline(self):
+        first = self.fixture.ids[0]
+        self.set_old_cooldowns(first)
+        started, release = threading.Event(), threading.Event()
+        def slow(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return PAYLOAD
+        self.requester.side_effect = slow
+        recovery = RecoveryUsageRefresh(self.fixture.store, service=self.service)
+        waiter = threading.Thread(target=recovery.refresh, args=([first],), kwargs={'timeout': 2})
+        waiter.start()
+        try:
+            self.assertTrue(started.wait(1))
+            recovery.refresh([first], timeout=.01)
+            self.assertTrue(waiter.is_alive())
+            self.requester.assert_called_once()
+        finally:
+            release.set()
+            waiter.join(3)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(self.service.cache()[first]['status'], 'ok')
+        recovery.refresh([first])
+        self.requester.assert_called_once()
 
     def test_deleted_account_is_removed_and_slow_queries_do_not_own_manager_lock(self):
         def request(*args, **kwargs):

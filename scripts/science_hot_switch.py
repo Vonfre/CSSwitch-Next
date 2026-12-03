@@ -62,20 +62,23 @@ def stop_gateway(manager, interrupt=False):
     raise SubscriptionError('旧订阅服务尚未退出，暂停状态已保留。')
 
 
-def configure(manager, enabled=True, pause_active=False):
+def configure(manager, enabled=True, pause_active=False, restart_running=True):
     if WINDOWS:
         raise SubscriptionError('免重启切换当前仅在本机 macOS 版本验证，Windows 请使用原生切换。')
     from science_native_switch import NativeSwitcher
     native = NativeSwitcher(manager)
     state = manager.store.snapshot()
     before = manager.science_state()
-    if enabled and state.get('hot_mode') and manager.owned(before):
-        # Reusing a live connection must not turn an account selection into a
-        # gateway upgrade that waits for the very reply the user wants to stop.
-        if not manager.health():
+    was_routed = bool(state.get('hot_mode') and manager.owned(before))
+    if enabled and was_routed:
+        health = manager.health()
+        if not health or (not pause_active and manager.gateway_needs_update(health)):
             manager.ensure_gateway(allow_native=True)
-        native.open_gui()
+        if not manager.health() or manager.science_state() != before:
+            raise SubscriptionError('服务状态已变化，请刷新并重新连接。')
         return {'message': '免重启切换已连接。后续请求使用所选账号，当前请求继续完成。', 'same_process': True}
+    if before.get('running') and not restart_running:
+        raise SubscriptionError('当前 Science 尚未接入，连接需要重启一次。请刷新后重新连接。')
     pending = native.json_file(native.journal, {})
     if pending.get('phase') not in (None, 'complete', 'rolled_back'):
         raise SubscriptionError('请先恢复未完成的原生切换。')
@@ -83,29 +86,32 @@ def configure(manager, enabled=True, pause_active=False):
     current = next((a for a in state['accounts'].values() if a['account_uuid'] == active.get('account_uuid')), None)
     if not current:
         raise SubscriptionError('请先完成 Science 官方登录并保存当前账号。')
-    if enabled:
-        if len(state['accounts']) < 2:
-            raise SubscriptionError('请先保存至少两个账号。')
-        if before.get('running'):
-            native.verify_login(current)
+    if enabled and not state.get('hot_mode') and len(state['accounts']) < 2:
+        raise SubscriptionError('请先保存至少两个账号。')
     # This one-time connection change restarts the app; subsequent route()/auto
     # calls only atomically change selection and never touch the daemon or DB.
     health = manager.health()
     if health and health.get('active_requests') and not pause_active:
         raise SubscriptionError('当前有请求正在回复，请完成后再更改接入模式，或使用「暂停并切换」。')
-    if pause_active and before.get('running'):
-        from science_pause_switch import running_roots
-        if running_roots(native):
-            raise SubscriptionError('会话尚未保存暂停状态，未重启 Science。')
+    if before.get('running'):
+        if enabled:
+            native.verify_login(current)
+        if pause_active:
+            from science_pause_switch import running_roots
+            if running_roots(native):
+                raise SubscriptionError('会话尚未保存暂停状态，未重启 Science。')
+        else:
+            native.ensure_login_switch_idle('更改订阅路由')
+    if manager.science_state() != before:
+        raise SubscriptionError('Science 实例已变化，请刷新后重新连接。')
     native.close_gui()
     if manager.science_state().get('running'):
         manager.run(manager.science, ['stop'], timeout=90)
     if manager.science_state().get('running'):
         raise SubscriptionError('Science 尚未停止，未中断网关。')
     try:
-        if enabled:
-            # Upgrade an idle old gateway so it understands native login slots.
-            stop_gateway(manager, interrupt=pause_active)
+        if enabled and pause_active:
+            stop_gateway(manager, interrupt=True)
         with manager.store.locked():
             updated = manager.store.read()
             updated['hot_mode'] = enabled
@@ -121,7 +127,7 @@ def configure(manager, enabled=True, pause_active=False):
         else:
             (manager.store.root / 'science.json').unlink(missing_ok=True)
         native.verify_login(current)
-    except Exception:
+    except Exception as error:
         native.close_gui()
         if manager.science_state().get('running'):
             manager.run(manager.science, ['stop'], timeout=90)
@@ -131,10 +137,16 @@ def configure(manager, enabled=True, pause_active=False):
             restored['mode'] = state['mode']
             restored['revision'] += 1
             manager.store.write(restored)
-        previous_hot = bool(state.get('hot_mode'))
-        if previous_hot: manager.ensure_gateway(allow_native=True)
-        launched = native.launch(hot=previous_hot)
-        if previous_hot: private_write(manager.store.root / 'science.json', json.dumps(launched).encode())
-        raise SubscriptionError('接入模式未完成，已恢复原模式；登录与会话目录未改动。') from None
+        receipt = manager.store.root / 'science.json'
+        receipt.unlink(missing_ok=True)
+        detail = str(error) if isinstance(error, SubscriptionError) else '本机接入组件执行失败。'
+        if before.get('running'):
+            try:
+                if was_routed: manager.ensure_gateway(allow_native=True)
+                restored_daemon = native.launch(hot=was_routed)
+                if was_routed: private_write(receipt, json.dumps(restored_daemon).encode())
+            except Exception:
+                raise SubscriptionError(detail + ' 已恢复订阅设置，请从 CSSwitch 重新打开 Science。') from None
+        raise SubscriptionError(detail + ' 已恢复原接入设置。') from None
     return {'message': ('已启用免重启切换和自动接管。后续切换不会重启 Science，正在回复的请求保持原账号。'
                         if enabled else '已恢复官方直连。账号原生切换仍会重启 Science。'), 'same_process': False}

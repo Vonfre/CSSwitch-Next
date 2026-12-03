@@ -1,3 +1,4 @@
+import './build-shell.mjs';
 import { copyFileSync, cpSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const root = new URL('../', import.meta.url);

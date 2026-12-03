@@ -456,17 +456,6 @@ class Workspace:
             write_json(self.pref, prefs)
             # Keep the inert cache until it is replaced by a later sync.
             return {'message': '仓库已移除，Science 中已安装的 Skills 保留。'}
-        if operation == 'pricing_get': return {'pricing': self.preferences().get('pricing', {})}
-        if operation == 'pricing_save':
-            model, rates = p.get('model'), p.get('rates')
-            if not isinstance(model, str) or not model.strip() or len(model) > 200 or not isinstance(rates, dict):
-                raise WorkspaceError('模型定价格式无效。')
-            if set(rates) != {'input', 'output', 'cache_read', 'cache_write'} or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 100000 for v in rates.values()):
-                raise WorkspaceError('价格必须是每百万 Tokens 的非负美元金额。')
-            prefs = self.preferences()
-            prefs.setdefault('pricing', {})[model] = rates
-            write_json(self.pref, prefs)
-            return {'message': '模型定价已保存。'}
         raise WorkspaceError('不支持的本地管理操作。')
 
 

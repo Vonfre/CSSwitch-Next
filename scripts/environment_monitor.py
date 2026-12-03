@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual, credential-free network observations. Never imports account services."""
+"""Credential-free network observations on official workspace entry or user request."""
 import concurrent.futures
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
@@ -274,6 +274,7 @@ class Monitor:
                 value = json.loads(stream.read(262145))
                 if not isinstance(value, dict) or value.get('schema') != 1:
                     raise ValueError('无效检测记录。')
+                value['enabled'] = value.get('enabled', True) is True
                 return value
         except FileNotFoundError:
             return {'schema': 1, 'enabled': True}
@@ -308,7 +309,7 @@ class Monitor:
         result.update(interval=INTERVAL, min_interval=MIN_INTERVAL, region_source=REGION_SOURCE, region_verified=REGION_VERIFIED)
         age = self.clock() - value.get('checked_at', 0)
         result['stale'] = not value.get('checked_at') or age > INTERVAL + 60 or age < 0
-        result['next_check_at'] = max(value.get('checked_at', 0) + INTERVAL, value.get('retry_at', 0)) if value.get('enabled') else None
+        result['next_check_at'] = None
         result['history'] = [h for h in result.get('history', []) if 0 <= self.clock() - h.get('at', 0) < 86400]
         cooldowns = value.get('endpoint_cooldowns', {})
         if all(cooldowns.get(key, 0) > self.clock() for key in (*TRACE_URLS, 'china', 'service')):
@@ -361,7 +362,7 @@ class Monitor:
     def manage(self, operation, enabled=None, ips=None):
         if operation == 'status':
             return self.public(self.read())
-        if operation not in ('tick', 'refresh', 'configure', 'clear', 'dns', 'udp'):
+        if operation not in ('enter', 'tick', 'refresh', 'configure', 'clear', 'dns', 'udp'):
             raise ValueError('未知环境检测操作。')
         with self.locked():
             value = self.read()
@@ -382,7 +383,7 @@ class Monitor:
                          'endpoint_cooldowns': value.get('endpoint_cooldowns', {})}
                 self.write(value)
                 return self.public(value)
-            if operation == 'tick' and not value.get('enabled', True):
+            if operation in ('enter', 'tick') and not value.get('enabled', True):
                 return self.public(value)
             now = self.clock()
             local = self.network()

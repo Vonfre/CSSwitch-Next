@@ -7,6 +7,8 @@ import re
 import stat
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
 
 
 class FileActionError(Exception):
@@ -23,6 +25,49 @@ DOCUMENTS = frozenset(('pdf txt md markdown csv tsv json jsonl yaml yml toml xml
     'doc docx odt rtf ppt pptx odp xls xlsx ods png jpg jpeg gif webp svg tif tiff '
     'bmp heic avif mp3 wav m4a mp4 mov webm fasta fa fna fastq fq pdb cif sdf').split())
 
+def parse_artifact_link(link):
+    """Extract native Copy link identifiers. The pasted URL is never requested."""
+    invalid = '请粘贴在 Science 文件菜单中点击 Copy link 得到的本机文件链接。'
+    if not isinstance(link, str) or len(link) > 2048:
+        raise FileActionError(invalid)
+    link = link.strip()
+    if not link or any(ord(c) < 33 or ord(c) == 127 for c in link):
+        raise FileActionError(invalid)
+    try:
+        url = urllib.parse.urlsplit(link)
+        match = re.fullmatch(r'/projects/([A-Za-z0-9_-]{1,128})/artifacts/([A-Za-z0-9_-]{1,128})/?', url.path)
+        if (not match or url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
+                or not url.port or url.username is not None or url.password is not None or url.fragment):
+            raise FileActionError(invalid)
+        query = urllib.parse.parse_qsl(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1) if url.query else []
+    except ValueError:
+        raise FileActionError(invalid) from None
+    if query and (query[0][0] != 'v' or not ID.fullmatch(query[0][1])):
+        raise FileActionError(invalid)
+    return match[1], match[2], query[0][1] if query else None
+
+
+def record_json(response):
+    raw = response.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise FileActionError('文件版本记录过大，无法确认本地文件。', 502)
+    return json.loads(raw)
+
+
+def authenticated_record(opener, origin, endpoint):
+    try:
+        with opener.open(origin + endpoint, timeout=8) as response:
+            return record_json(response)
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code in (401, 403):
+            raise FileActionError('当前 Science 登录无法访问这个文件。', error.code) from None
+        if error.code == 404:
+            raise FileActionError('当前登录的 Science 工作区找不到这个文件。', 404) from None
+        raise FileActionError('暂时无法读取 Science 文件记录。', 502) from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise FileActionError('Science 文件信息暂不可用，请稍后重试。', 502) from error
+
 
 def native_json(port, headers, endpoint):
     credentials = {k: headers[k] for k in ('Cookie', 'Authorization') if headers.get(k)}
@@ -36,17 +81,14 @@ def native_json(port, headers, endpoint):
             raise FileActionError('Science 登录已失效，请从 CSSwitch 重新打开页面。', 401)
         if response.status != 200:
             raise FileActionError('无法读取此文件的 Science 存储记录。', 502)
-        raw = response.read(4 * 1024 * 1024 + 1)
-        if len(raw) > 4 * 1024 * 1024:
-            raise FileActionError('文件版本记录过大，无法确认本地文件。', 502)
-        return json.loads(raw)
+        return record_json(response)
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise FileActionError('Science 文件信息暂不可用，请稍后重试。', 502) from error
     finally:
         conn.close()
 
 
-def resolve_artifact(payload, request):
+def resolve_artifact(payload, request, *, project=None):
     if not isinstance(payload, dict) or set(payload) - {'artifactId', 'versionId', 'action'}:
         raise FileActionError('只支持通过 Science 文件记录打开本地文件。')
     artifact, version = payload.get('artifactId'), payload.get('versionId')
@@ -60,6 +102,8 @@ def resolve_artifact(payload, request):
     metadata = request(prefix + '/metadata')
     if not isinstance(metadata, dict):
         raise FileActionError('文件存储记录格式不受支持。', 422)
+    if project is not None and (metadata.get('project_id') != project or metadata.get('id') != artifact):
+        raise FileActionError('文件记录与链接中的项目或文件不匹配。', 404)
     selected = metadata
     if version is not None and version != metadata.get('version_id'):
         versions = request(prefix + '/versions')
@@ -84,8 +128,8 @@ def resolve_artifact(payload, request):
     return resolved, info
 
 
-def open_artifact(payload, request, enabled=lambda: True):
-    path, before = resolve_artifact(payload, request)
+def open_artifact(payload, request, enabled=lambda: True, *, project=None):
+    path, before = resolve_artifact(payload, request, project=project)
     if sys.platform not in ('darwin', 'win32'):
         raise FileActionError('本地文件插件支持 macOS 和 Windows。', 422)
     action = payload['action']

@@ -14,7 +14,6 @@ import urllib.request
 from routing import load_profile, select_model_route
 from csswitch_proxy import PROVIDERS
 from responses_adapter import from_chat
-from usage import record
 from translatejs_edge import translate as edge_translate
 
 LITERAL = re.compile(r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*' '''.rstrip())
@@ -69,6 +68,8 @@ class Translator:
 
     def state(self):
         cfg = json.loads(self.config.read_text())
+        if cfg.get('mode', 'proxy') != 'proxy':
+            return False, False
         return cfg.get('science_zh') is True, cfg.get('science_zh_online') is True
 
     def revision(self):
@@ -182,34 +183,23 @@ class Translator:
             def redirect_request(self, *args):
                 return None
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        started, success, usage = time.monotonic(), False, {}
-        try:
-            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-            with opener.open(req, timeout=25) as response:
-                raw = response.read(256 * 1024 + 1)
-            if len(raw) > 256 * 1024:
-                raise ValueError('Oversized translation response')
-            data = json.loads(raw)
-            usage = data.get('usage', {})
-            if mode == 'anthropic':
-                result = ''.join(block.get('text','') for block in data.get('content',[]) if block.get('type') == 'text')
-            elif mode == 'responses':
-                result = ''.join(block.get('text','') for item in data.get('output',[]) if item.get('type')=='message'
-                                 for block in item.get('content',[]) if block.get('type')=='output_text')
-                usage = {**usage, 'input_tokens':usage.get('input_tokens',0), 'output_tokens':usage.get('output_tokens',0)}
-            else:
-                result = data['choices'][0]['message']['content']
-                usage = {'input_tokens':usage.get('prompt_tokens',0), 'output_tokens':usage.get('completion_tokens',0)}
-            result = re.sub(r'^```(?:json)?\s*|\s*```$', '', result.strip())
-            translated = json.loads(result)['translations']
-            if not isinstance(translated, list) or len(translated) != len(texts):
-                raise ValueError('Invalid translation count')
-            if not all(valid_translation(source, text) for source, text in zip(texts, translated)):
-                raise ValueError('Invalid translation text or placeholders')
-            success = True
-            return dict(zip(texts, translated))
-        finally:
-            try:
-                record(str(self.config.parent/'usage.jsonl'), plan['provider'], target, started, usage, success, mode)
-            except OSError:
-                pass
+        req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
+        with opener.open(req, timeout=25) as response:
+            raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError('Oversized translation response')
+        data = json.loads(raw)
+        if mode == 'anthropic':
+            result = ''.join(block.get('text','') for block in data.get('content',[]) if block.get('type') == 'text')
+        elif mode == 'responses':
+            result = ''.join(block.get('text','') for item in data.get('output',[]) if item.get('type')=='message'
+                             for block in item.get('content',[]) if block.get('type')=='output_text')
+        else:
+            result = data['choices'][0]['message']['content']
+        result = re.sub(r'^```(?:json)?\s*|\s*```$', '', result.strip())
+        translated = json.loads(result)['translations']
+        if not isinstance(translated, list) or len(translated) != len(texts):
+            raise ValueError('Invalid translation count')
+        if not all(valid_translation(source, text) for source, text in zip(texts, translated)):
+            raise ValueError('Invalid translation text or placeholders')
+        return dict(zip(texts, translated))

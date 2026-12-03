@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 
-async function setup(page, warning = false) {
-  await page.addInitScript(({ warning }) => {
+async function setup(page, warning = false, { mode = 'official', openPanel = true } = {}) {
+  await page.addInitScript(({ warning, mode }) => {
     const now = Date.now() / 1000;
     window.environmentFixture = {
-      enabled: true, checked_at: now, stale: false, interval: 300, min_interval: 60, level: warning ? 'warning' : 'unknown',
+      enabled: localStorage.getItem('fixture-environment-enabled') !== 'false', checked_at: now, stale: false, interval: 300, min_interval: 60, level: warning ? 'warning' : 'unknown',
       observations: { api: { ok: true, ip: '2001:4860:4860::8888', country: 'US', latency_ms: 123 }, web: { ok: true, ip: '8.8.4.4', country: 'JP', latency_ms: 84 }, general: { ok: false, error: 'network' } },
       intelligence: { ip: '2001:4860:4860::8888', endpoint: 'api', status: 'unknown', source: 'Net.Coffee', trust_score: 99, is_residential: true, country: 'Taiwan', city: 'Chang-hua', organization: 'Chunghwa Telecom Co., Ltd.', asn: 3462 },
       checks: [
@@ -19,28 +19,36 @@ async function setup(page, warning = false) {
       history: [{ at: now - 600, endpoint: 'api', from: '1.1.1.1', to: '8.8.8.8', from_country: 'US', to_country: 'US' }],
       region_verified: '2026-11-10',
     };
-    window.environmentCalls = []; window.environmentListeners = {};
-    window.emitEnvironment = () => window.environmentListeners['environment-updated']?.({ payload: structuredClone(window.environmentFixture) });
+    window.environmentCalls = [];
     window.__TAURI__ = {
-      event: { listen: async (name, handler) => { window.environmentListeners[name] = handler; return () => {}; } },
       core: { invoke: async (cmd, args = {}) => {
         window.environmentCalls.push({ cmd, args });
-        if (cmd === 'get_config') return { mode: 'official', provider: '', connections: [], proxy_port: 18992, sandbox_port: 8991 };
+        if (cmd === 'status') return { proxy: 'amber', sandbox: 'amber' };
+        if (cmd === 'set_mode') { mode = args.mode; return; }
+        if (cmd === 'get_config') return { mode, provider: '', connections: [], proxy_port: 18992, sandbox_port: 8991 };
         if (cmd === 'app_version') return '0.9.0';
         if (cmd === 'check_update') return { available: false };
         if (cmd === 'read_logs') return { proxy: 'ready', sandbox: '' };
         if (cmd === 'subscription_manage') return { accounts: [], ready_accounts: 0, native: {}, science: {} };
         if (cmd === 'environment_open_source') return;
         if (cmd !== 'environment_manage') throw new Error(cmd);
-        if (args.operation === 'refresh' && window.holdEnvironment) await new Promise(resolve => { window.releaseEnvironment = resolve; });
+        if (args.operation === 'refresh' && window.holdEnvironment) {
+          const snapshot = structuredClone(window.environmentFixture);
+          await new Promise(resolve => { window.releaseEnvironment = resolve; });
+          return snapshot;
+        }
         if (window.failEnvironment) throw new Error('request failed');
-        if (args.operation === 'configure') window.environmentFixture.enabled = args.enabled;
+        if (args.operation === 'configure') {
+          window.environmentFixture.enabled = args.enabled;
+          localStorage.setItem('fixture-environment-enabled', String(args.enabled));
+        }
         if (args.operation === 'clear') window.environmentFixture = { enabled: window.environmentFixture.enabled, history: [] };
         return structuredClone(window.environmentFixture);
       } },
     };
-  }, { warning });
+  }, { warning, mode });
   await page.goto('/');
+  if (!openPanel) return;
   await page.locator('[data-view="environment"]').click();
   await expect(page.locator('#environmentPanel')).toBeVisible();
 }
@@ -63,20 +71,69 @@ test('shows complete IPs by default, supports persistent hiding and escapes untr
   await expect(page.locator('.environment-exits')).toContainText('2001:4860:4860::8888');
 });
 
-test('only manual detection contacts the network, including after navigation and elapsed timers', async ({ page }) => {
+test('official mode runs one entry check and navigation and timers never trigger another', async ({ page }) => {
   await page.clock.install();
   await setup(page);
   await expect(page.getByRole('switch', { name: '实时环境监测' })).toHaveCount(0);
-  await expect(page.locator('.env-toolbar')).toContainText('仅手动检测');
+  await expect(page.getByRole('checkbox', { name: '进入官方模式时检测' })).toBeChecked();
   await page.clock.fastForward(600_000);
   await page.locator('[data-view="logs"]').click();
   await page.locator('[data-view="environment"]').click();
-  expect(await page.evaluate(() => window.environmentCalls.filter(c => c.cmd === 'environment_manage' && c.args.operation !== 'status'))).toHaveLength(0);
+  expect(await page.evaluate(() => window.environmentCalls.filter(c => c.cmd === 'environment_manage' && c.args.operation !== 'status').map(c => c.args.operation))).toEqual(['enter']);
   await page.locator('#environmentRefresh').click();
   await expect(page.locator('#environmentRefresh')).toBeEnabled();
   const calls = await page.evaluate(() => window.environmentCalls);
-  expect(calls.filter(c => c.cmd === 'environment_manage' && c.args.operation !== 'status').map(c => c.args.operation)).toEqual(['refresh']);
+  expect(calls.filter(c => c.cmd === 'environment_manage' && c.args.operation !== 'status').map(c => c.args.operation)).toEqual(['enter', 'refresh']);
   expect(calls.filter(c => c.cmd === 'subscription_manage').every(c => c.args.operation === 'status')).toBe(true);
+});
+
+test('API mode performs no environment reads and every real official entry performs one check', async ({ page }) => {
+  await setup(page, false, { mode: 'proxy', openPanel: false });
+  const envNav = page.locator('.nav-item[data-view="environment"]');
+  const badge = page.locator('#environmentBadge');
+  await expect(envNav).toBeHidden();
+  await expect(badge).toBeHidden();
+  const ops = () => page.evaluate(() => window.environmentCalls.filter(c => c.cmd === 'environment_manage').map(c => c.args.operation));
+  await page.locator('button[data-mode="proxy"]').click();
+  expect(await ops()).toEqual([]);
+  await page.locator('button[data-mode="official"]').click();
+  await expect(envNav).toBeVisible();
+  await expect(badge).toBeVisible();
+  await page.locator('button[data-mode="official"]').click();
+  expect(await ops()).toEqual(['enter']);
+  await envNav.click();
+  await expect(page.locator('#environmentPanel')).toBeVisible();
+  await page.evaluate(() => {
+    window.environmentFixture.level = 'warning';
+    window.holdEnvironment = true;
+  });
+  await page.locator('#environmentRefresh').click();
+  await page.locator('button[data-mode="proxy"]').click();
+  await expect(envNav).toBeHidden();
+  await expect(badge).toBeHidden();
+  await expect(page.locator('#environmentAlert')).toBeHidden();
+  await page.evaluate(async () => { await loadEnvironment(true); await environmentAction('dns'); });
+  const before = await ops();
+  await page.evaluate(() => { window.environmentFixture.level = 'ok'; });
+  await page.locator('button[data-mode="official"]').click();
+  await expect(badge).toContainText('已完成检查');
+  await page.evaluate(() => window.releaseEnvironment());
+  await expect(badge).toContainText('已完成检查');
+  expect(await ops()).toEqual([...before, 'enter']);
+  expect(before).toEqual(['enter', 'status', 'refresh']);
+});
+
+test('entry preference survives reload and manual refresh stays available', async ({ page }) => {
+  await setup(page);
+  const pref = page.getByRole('checkbox', { name: '进入官方模式时检测' });
+  await pref.uncheck();
+  await expect(pref).toBeEnabled();
+  await page.reload();
+  await page.locator('.nav-item[data-view="environment"]').click();
+  await expect(pref).not.toBeChecked();
+  await page.locator('#environmentRefresh').click();
+  await expect(page.locator('#environmentRefresh')).toBeEnabled();
+  expect(await page.evaluate(() => window.environmentCalls.filter(c => c.cmd === 'environment_manage').map(c => c.args.operation))).toEqual(['enter', 'status', 'refresh']);
 });
 
 test('immediate detection replaces the exit without a top-right refresh', async ({ page }) => {
@@ -101,15 +158,16 @@ test('explicit service cooldown explains why a fresh scan is unavailable', async
 });
 
 test('native alerts update across pages without duplicate scans and stale evidence loses live status', async ({ page }) => {
+  await page.clock.install();
   await setup(page, true);
   await page.locator('[data-view="logs"]').click();
   await expect(page.locator('#environmentAlert')).toBeVisible();
-  await page.evaluate(() => { window.environmentFixture.checked_at -= 400; window.emitEnvironment(); });
+  await page.clock.fastForward(400_000);
   await expect(page.locator('#environmentBadge')).toContainText('结果待更新');
   await expect(page.locator('#environmentAlert')).toBeHidden();
   await expect(page.locator('#logText')).toHaveText('ready');
   const scans = await page.evaluate(() => window.environmentCalls.filter(c => c.cmd === 'environment_manage' && c.args.operation !== 'status'));
-  expect(scans).toHaveLength(0);
+  expect(scans.map(c => c.args.operation)).toEqual(['enter']);
 });
 
 test('slow manual scans allow navigation, deduplicate clicks and do not replace a later page', async ({ page }) => {
@@ -147,7 +205,7 @@ test('desktop and narrow layouts fit with full IPv6 and live updates keep keyboa
   await setup(page, true);
   await page.locator('#environmentShowIP').uncheck();
   await page.locator('#environmentRefresh').focus();
-  await page.evaluate(() => window.emitEnvironment());
+  await page.evaluate(() => loadEnvironment());
   await expect(page.locator('#environmentRefresh')).toBeFocused();
   mkdirSync('../artifacts', { recursive: true });
   await page.setViewportSize({ width: 1180, height: 850 });
@@ -194,7 +252,7 @@ test('full IPv4 fits on one line at the normal desktop window size', async ({ pa
   await setup(page);
   await page.evaluate(() => {
     for (const key of ['china', 'general', 'api']) window.environmentFixture.observations[key] = { ok: true, ip: '218.208.123.123', country: 'MY' };
-    window.emitEnvironment();
+    return loadEnvironment();
   });
   for (const width of [980, 1180]) {
     await page.setViewportSize({ width, height: 850 });

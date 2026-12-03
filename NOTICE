@@ -8,8 +8,10 @@ consistent with the destination repository's existing license.
 Architectural references (no Swift or SciPort source copied):
 AIUsage: https://github.com/sylearn/AIUsage (Apache-2.0)
 SciPort: https://github.com/Vonfre/claude-science-api (Apache-2.0 / MIT upstream)
-CC Switch: https://github.com/farion1231/cc-switch (MIT), UI workflow reference;
-no React component source copied.
+The desktop shell adapts components and design tokens from CC Switch v4.0.46,
+and the account quota formatter adapts an earlier CC Switch revision.
+Copyright (c) 2025 Jason Young, MIT. See desktop/src/assets/cc-switch-LICENSE.txt
+and docs/THIRD_PARTY.md. Upstream: https://github.com/farion1231/cc-switch
 
 Lucide icons retain their ISC license in desktop/src/assets/lucide-LICENSE.txt.
 Marked retains its MIT license in desktop/src/assets/marked-LICENSE.txt.

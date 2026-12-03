@@ -11,11 +11,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from subscription_store import Store, SubscriptionError
+from subscription_store import Store, SubscriptionError, private_write
 import subscription_gateway as module
 
 BODY = json.dumps({'model': 'claude-sonnet-4-5', 'stream': True, 'max_tokens': 128,
@@ -83,6 +83,7 @@ class GatewayTests(unittest.TestCase):
             conn.close()
 
     def test_429_falls_back_with_exact_history_and_tool_results(self):
+        self.store.route(self.ids[0], prefer=True)
         self.upstream.behavior = lambda h: self.respond(h, 429, b'{}') if h.headers['Authorization'] == 'Bearer synthetic-A' else self.respond(h)
         status, body = self.request()
         self.assertEqual((status, body), (200, FULL))
@@ -93,6 +94,198 @@ class GatewayTests(unittest.TestCase):
         self.request()
         self.assertEqual(len(self.upstream.calls), 3)
         self.assertEqual(self.upstream.calls[-1][0], 'Bearer synthetic-B')
+        self.upstream.behavior = lambda h: self.respond(h, body=b'{"data":[]}', sse=False)
+        self.assertEqual(self.request('/v1/models', method='GET', body=None), (200, b'{"data":[]}'))
+        self.assertEqual(self.upstream.calls[-1], ('Bearer synthetic-A', b''))
+
+    def test_legacy_inference_cooldown_does_not_block_metadata(self):
+        self.store.route(self.ids[0])
+        with self.store.locked():
+            state = self.store.read()
+            state['accounts'][self.ids[0]].update(last_status=429, cooldown_until=time.time() + 3600)
+            self.store.write(state)
+        self.upstream.behavior = lambda h: self.respond(h, body=b'{}', sse=False)
+
+        self.assertEqual(self.request()[0], 429)
+        self.assertEqual(self.request('/v1/models', method='GET', body=None), (200, b'{}'))
+        self.assertEqual(self.request('/v1/messages/count_tokens'), (200, b'{}'))
+        self.assertEqual(self.request()[0], 429)
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', b''), ('Bearer synthetic-A', BODY)])
+
+    def seed_legacy_cooldowns(self, preferred=None, backup_quota=0, cache_age=0):
+        self.store.route(preferred or self.ids[0], prefer=True)
+        now = time.time()
+        five_hour_reset, weekly_reset = now + 3600, now + 86400
+        with self.store.locked():
+            state = self.store.read()
+            state['hot_mode'] = True
+            for ident, deadline in zip(self.ids, (weekly_reset, five_hour_reset)):
+                state['accounts'][ident].update(last_status=429, cooldown_until=deadline)
+            self.store.write(state)
+        cache = {'_revision': state['revision']}
+        fetched = now - cache_age
+        for ident in self.ids:
+            cache[ident] = {'status': 'ok', 'checked_at': fetched, 'fetched_at': fetched, 'retry_at': fetched + 60,
+                            'windows': [
+                                {'key': 'five_hour', 'remaining_percent': 100 if ident == self.ids[0] else backup_quota,
+                                 'resets_at': five_hour_reset},
+                                {'key': 'seven_day', 'remaining_percent': 100, 'resets_at': weekly_reset},
+                            ]}
+        private_write(self.store.root / 'usage.json', json.dumps(cache).encode())
+
+    def test_one_concurrent_conversation_can_recover_a_legacy_cooldown(self):
+        self.seed_legacy_cooldowns()
+        started, release = threading.Event(), threading.Event()
+        def hold_first_reply(handler):
+            started.set()
+            release.wait(5)
+            self.respond(handler)
+        self.upstream.behavior = hold_first_reply
+        original = dict(json.loads(BODY), metadata={'user_id': 'fixture-user'})
+        body = json.dumps(original, ensure_ascii=False, indent=2).encode()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.request, body=body)
+            try:
+                self.assertTrue(started.wait(2), 'The existing conversation must reach the account with quota')
+                self.assertEqual(self.request()[0], 429)
+                self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', body)])
+            finally:
+                release.set()
+            self.assertEqual(first.result(), (200, FULL))
+        self.assertEqual(self.store.public()['next_account_id'], self.ids[0])
+        self.assertEqual(self.request(), (200, FULL))
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', body), ('Bearer synthetic-A', BODY)])
+
+    def test_legacy_probe_honors_fresh_429_before_any_more_conversations(self):
+        self.seed_legacy_cooldowns()
+        self.upstream.behavior = lambda h: self.respond(h, 429, b'{}', sse=False, retry='90')
+        self.assertEqual(self.request()[0], 429)
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', BODY)])
+        self.assertEqual(self.request()[0], 429)
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', BODY)])
+        state = self.store.snapshot()
+        self.assertNotIn(self.ids[0], self.store.candidate_ids(state, now=time.time() + 88))
+        self.assertIn(self.ids[0], self.store.candidate_ids(state, now=time.time() + 92))
+
+    def test_live_429_hands_the_same_conversation_to_a_recoverable_backup(self):
+        self.seed_legacy_cooldowns(preferred=self.ids[1], backup_quota=50)
+        # B's quota snapshot predates the live 429.
+        with self.store.locked():
+            state = self.store.read()
+            state['accounts'][self.ids[1]]['cooldown_until'] = 0
+            self.store.write(state)
+        def limit_preferred(handler):
+            if handler.headers['Authorization'] == 'Bearer synthetic-B':
+                return self.respond(handler, 429, b'{}', sse=False)
+            self.respond(handler)
+        self.upstream.behavior = limit_preferred
+        self.assertEqual(self.request(), (200, FULL))
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-B', BODY), ('Bearer synthetic-A', BODY)])
+        self.assertEqual(self.gateway.last_inference['account_id'], self.ids[0])
+
+    def test_stale_quota_gets_refreshed_before_forwarding_the_waiting_conversation(self):
+        self.seed_legacy_cooldowns(cache_age=86400)
+        def refresh(ids):
+            self.assertIn(self.ids[0], ids)
+            self.assertEqual(self.upstream.calls, [])
+            path = self.store.root / 'usage.json'
+            cache = json.loads(path.read_bytes())
+            now = time.time()
+            for ident in ids:
+                cache[ident].update(checked_at=now, fetched_at=now, retry_at=now + 60)
+            private_write(path, json.dumps(cache).encode())
+        self.gateway.recovery_usage = Mock(spec=['refresh'])
+        self.gateway.recovery_usage.refresh.side_effect = refresh
+        self.assertEqual(self.request(), (200, FULL))
+        self.gateway.recovery_usage.refresh.assert_called_once()
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', BODY)])
+
+    def test_legacy_cooldown_clears_after_a_complete_non_streaming_message(self):
+        self.seed_legacy_cooldowns()
+        body = json.dumps(dict(json.loads(BODY), stream=False)).encode()
+        reply = json.dumps({'type': 'message', 'id': 'msg_fixture', 'role': 'assistant',
+                            'model': 'claude-sonnet-4-5', 'content': [{'type': 'text', 'text': '435'}],
+                            'stop_reason': 'end_turn', 'stop_sequence': None,
+                            'usage': {'input_tokens': 10, 'output_tokens': 1}}).encode()
+        self.upstream.behavior = lambda h: self.respond(h, body=reply, sse=False)
+        self.assertEqual(self.request(body=body), (200, reply))
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', body)])
+        self.wait_for_idle_gateway()
+        self.assertEqual(self.store.public()['next_account_id'], self.ids[0])
+        self.assertEqual(self.gateway.last_inference['account_id'], self.ids[0])
+
+    def wait_for_idle_gateway(self):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with self.gateway.lock:
+                if not self.gateway.active:
+                    return
+            time.sleep(0.01)
+        self.fail('The gateway did not finish handling the upstream response')
+
+    def check_inconclusive_recovery(self, status, reply, *, sse=False):
+        self.seed_legacy_cooldowns(backup_quota=50)
+        # B is recoverable too. Replaying on B could duplicate a turn or a tool call.
+        self.upstream.behavior = lambda h: self.respond(h, status=status, body=reply, sse=sse)
+        body = BODY if sse else json.dumps(dict(json.loads(BODY), stream=False)).encode()
+        result = self.request(body=body)
+        self.wait_for_idle_gateway()
+        self.assertEqual(self.upstream.calls, [('Bearer synthetic-A', body)])
+        state = self.store.snapshot()
+        self.assertGreater(self.store.cooldown_until(state['accounts'][self.ids[0]]), time.time())
+        self.assertIsNone(self.gateway.last_inference)
+        return result
+
+    def test_partial_legacy_stream_neither_replays_nor_clears_cooldown(self):
+        partial = b'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n'
+        status, reply = self.check_inconclusive_recovery(200, partial, sse=True)
+        self.assertEqual(status, 200)
+        self.assertIn(partial, reply)
+        self.assertIn(b'event: error', reply)
+
+    def test_successful_http_status_with_non_message_json_keeps_legacy_cooldown(self):
+        self.check_inconclusive_recovery(200, b'{"type":"list","data":[]}')
+
+    def test_successful_http_status_with_malformed_json_keeps_legacy_cooldown(self):
+        self.check_inconclusive_recovery(200, b'{"type":"message",')
+
+    def test_bad_request_on_legacy_recovery_neither_replays_nor_clears_cooldown(self):
+        status, _ = self.check_inconclusive_recovery(400, b'{"error":{"type":"invalid_request_error"}}')
+        self.assertEqual(status, 400)
+
+    def test_model_list_retry_after_is_scoped_to_model_list(self):
+        def behavior(handler):
+            if handler.path == '/v1/models' and handler.headers['Authorization'] == 'Bearer synthetic-A':
+                return self.respond(handler, 429, b'{}', sse=False)
+            if handler.path == '/v1/messages':
+                return self.respond(handler)
+            return self.respond(handler, body=b'{}', sse=False)
+
+        self.upstream.behavior = behavior
+        self.assertEqual(self.request('/v1/models', method='GET', body=None), (200, b'{}'))
+        self.assertEqual(self.store.snapshot()['selected'], self.ids[0])
+        self.assertEqual(self.request(), (200, FULL))
+        self.assertEqual(self.request('/v1/messages/count_tokens'), (200, b'{}'))
+        self.assertEqual(self.request('/v1/models', method='GET', body=None), (200, b'{}'))
+        self.assertEqual(self.upstream.calls, [
+            ('Bearer synthetic-A', b''), ('Bearer synthetic-B', b''),
+            ('Bearer synthetic-A', BODY), ('Bearer synthetic-A', BODY), ('Bearer synthetic-B', b''),
+        ])
+
+    def test_model_list_unauthorized_still_disables_inference_for_that_account(self):
+        def behavior(handler):
+            if handler.path == '/v1/models' and handler.headers['Authorization'] == 'Bearer synthetic-A':
+                return self.respond(handler, 401, b'{}', sse=False)
+            if handler.path == '/v1/messages':
+                return self.respond(handler)
+            return self.respond(handler, body=b'{}', sse=False)
+
+        self.upstream.behavior = behavior
+        self.assertEqual(self.request('/v1/models', method='GET', body=None), (200, b'{}'))
+        self.assertEqual(self.request(), (200, FULL))
+        self.assertEqual(self.upstream.calls, [
+            ('Bearer synthetic-A', b''), ('Bearer synthetic-B', b''), ('Bearer synthetic-B', BODY),
+        ])
 
     def test_deleted_account_is_not_restored_by_a_late_refresh(self):
         ident = self.ids[0]

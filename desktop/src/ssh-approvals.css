@@ -1,0 +1,11 @@
+.ssh-approvals { padding: 0 16px 14px; color: var(--muted); font-size: 13px; }
+.ssh-batch-toolbar, .ssh-host, .ssh-select { display: flex; align-items: center; gap: 9px; }
+.ssh-batch-toolbar { flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--line); }
+.ssh-batch-toolbar .actions { margin-left: auto; }
+.ssh-approvals input[type="checkbox"] { width: 16px; height: 16px; margin: 0; flex-shrink: 0; accent-color: var(--action); }
+.ssh-host-list { max-height: min(42vh, 350px); overflow-y: auto; }
+.ssh-host { padding: 8px 0; border-top: 1px solid var(--line); color: var(--text); cursor: pointer; }
+.ssh-host span { overflow-wrap: anywhere; }
+.ssh-host small { margin-left: auto; flex-shrink: 0; font-size: 12px; color: var(--muted); }
+.ssh-host .ssh-allowed { color: var(--success); }
+.ssh-failures { padding-left: 20px; color: var(--danger); overflow-wrap: anywhere; }

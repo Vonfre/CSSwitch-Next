@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'proxy'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from science_local_files import FileActionError, native_json, open_artifact
+from science_local_files import DOCUMENTS, FileActionError, native_json, open_artifact
 from routing import load_profile
 from csswitch_proxy import PROVIDERS
 from science_models import adapt_model_response
@@ -40,6 +40,7 @@ HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 
 class LoopbackServer(ThreadingHTTPServer):
     # Native Science loads many lazy modules at once on a cold page entry.
     request_queue_size = 128
+    mode = 'proxy'
 
     def __init__(self, *args, **kwargs):
         self.file_token = secrets.token_urlsafe(32)
@@ -63,23 +64,27 @@ class UpgradeResponse(http.client.HTTPResponse):
         self.fp = sock.makefile('rb', buffering=0)
 
 
-def inject_html(body):
-    tag = ('<script src="/__csswitch/model-compat.js"></script><script>' + BOOTSTRAP + '</script>').encode()
+def inject_html(body, mode='proxy'):
+    if mode == 'official':
+        tag = b'<script defer src="/__csswitch/files.js"></script>'
+    else:
+        tag = ('<script src="/__csswitch/model-compat.js"></script><script>' + BOOTSTRAP + '</script>').encode()
     marker = body.lower().rfind(b'</body>')
     return body[:marker] + tag + body[marker:] if marker >= 0 else body + tag
 
 
-def script_policy(value):
+def script_policy(value, mode='proxy'):
     # Respect every other directive; add only our local script and bootstrap hash.
     directives = [d.strip() for d in value.split(';') if d.strip()]
+    additions = ["'self'"] if mode == 'official' else ["'self'", SCRIPT_HASH]
     for key in ('script-src', 'script-src-elem'):
         i = next((i for i, d in enumerate(directives) if d.split()[0].lower() == key), None)
         if i is not None:
-            directives[i] = ' '.join(t for t in directives[i].split() if t != "'none'") + " 'self' " + SCRIPT_HASH
+            directives[i] = ' '.join([*[t for t in directives[i].split() if t != "'none'"], *additions])
         elif key == 'script-src':
             default = next((d.split()[1:] for d in directives if d.startswith('default-src ')), None)
             if default is not None:
-                directives.append(' '.join([key, *[t for t in default if t != "'none'"], "'self'", SCRIPT_HASH]))
+                directives.append(' '.join([key, *[t for t in default if t != "'none'"], *additions]))
     return '; '.join(directives)
 
 
@@ -178,13 +183,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.local_reply(200, b'{}', 'application/json')
         origins = {f'http://127.0.0.1:{self.server.server_port}', f'http://localhost:{self.server.server_port}'}
         hosts = {o.split('//')[1] for o in origins}
-        if self.headers.get('Host') not in hosts or (self.headers.get('Origin') and self.headers['Origin'] not in origins):
+        host = self.headers.get('Host')
+        if host not in hosts or (self.headers.get('Origin') and self.headers['Origin'] != 'http://' + host):
             self.close_connection = True
             return self.local_reply(403)
         if not self.path.startswith('/') or self.path.startswith('//') or urlsplit(self.path).netloc:
             return self.local_reply(400)
         if self.path == '/__csswitch/health':
             return self.local_reply(200, b'{}', 'application/json')
+        official = self.server.mode == 'official'
+        if official and host != f'localhost:{self.server.server_port}':
+            return self.local_reply(403)
+        if official and self.path.startswith('/__csswitch/'):
+            if self.path == '/__csswitch/config':
+                # An already-open page from a previous version can restore its original text.
+                return self.local_reply(200, b'{"enabled":false,"online":false,"translationToken":null}', 'application/json')
+            if self.path not in ('/__csswitch/files.js', '/__csswitch/files/config', '/__csswitch/files/action'):
+                self.close_connection = True
+                return self.local_reply(404)
         if self.path == '/__csswitch/config':
             try:
                 enabled, online = self.translator().state()
@@ -231,7 +247,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.local_reply(410, json.dumps({'error': '模型映射已改由 CSSwitch 统一管理，请刷新页面。'}, ensure_ascii=False).encode(), 'application/json')
         if self.path == '/__csswitch/files/config':
             enabled = self.files_enabled()
-            return self.local_reply(200, json.dumps({'enabled': enabled, 'token': self.server.file_token if enabled else None}).encode(), 'application/json')
+            config = {'enabled': enabled, 'token': self.server.file_token if enabled else None}
+            if enabled:
+                config['openExtensions'] = sorted(DOCUMENTS)
+            return self.local_reply(200, json.dumps(config).encode(), 'application/json')
         if self.path == '/__csswitch/files/action':
             return self.file_action(origins)
         if self.path.startswith('/__csswitch/'):
@@ -252,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             headers['Host'] = base.split('//')[1]
             headers['Accept-Encoding'] = 'identity'
             asset_path = urlsplit(self.path).path
-            native_script = bool(re.fullmatch(r'/assets/[A-Za-z0-9_.-]+\.js', asset_path))
+            native_script = not official and bool(re.fullmatch(r'/assets/[A-Za-z0-9_.-]+\.js', asset_path))
             if native_script:
                 for key in list(headers):
                     if key.lower() in {'if-none-match', 'if-modified-since'}:
@@ -275,9 +294,9 @@ class Handler(BaseHTTPRequestHandler):
             selection_path = path in {'/api/frames', '/api/preferences/carried', '/api/preferences/reviewer-model'} or re.fullmatch(r'/api/frames/[A-Za-z0-9_-]+(?:/trace-shallow)?', path)
             is_selection = self.command == 'GET' and selection_path and res.status == 200 and 'application/json' in res.getheader('Content-Type', '') and not res.getheader('Content-Encoding')
             is_skills = self.command == 'GET' and path == '/api/skills/catalog' and res.status == 200 and 'application/json' in res.getheader('Content-Type', '') and not res.getheader('Content-Encoding')
-            is_json = is_models or is_selection or is_skills
+            is_json = not official and (is_models or is_selection or is_skills)
             is_script = self.command == 'GET' and native_script and res.status == 200 and not res.getheader('Content-Encoding') and 'javascript' in res.getheader('Content-Type', '')
-            payload = inject_html(res.read()) if is_html else res.read() if is_json or is_script else None
+            payload = inject_html(res.read(), self.server.mode) if is_html else res.read() if is_json or is_script else None
             if is_script:
                 self.translator().observe_asset(payload)
             if is_json:
@@ -301,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
                 if key == 'location' and v.startswith(base + '/'):
                     v = f'http://{self.headers["Host"]}' + v[len(base):]
                 if is_html and key == 'content-security-policy':
-                    v = script_policy(v)
+                    v = script_policy(v, self.server.mode)
                 self.send_header(k, v)
             if upgraded and res.status == 101:
                 self.send_header('Connection', 'Upgrade')
@@ -351,13 +370,14 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream-port', type=int, required=True)
+    parser.add_argument('--mode', choices=('official', 'proxy'), default='proxy')
     parser.add_argument('--port', type=int, default=0, help='Loopback entry port; use 0 to allocate one')
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--ready', type=Path, required=True)
     args = parser.parse_args()
     server = LoopbackServer(('127.0.0.1', args.port), Handler)
     server.daemon_threads = True
-    server.upstream_port, server.config = args.upstream_port, args.config
+    server.upstream_port, server.config, server.mode = args.upstream_port, args.config, args.mode
     # The parent chooses a unique private readiness file. Never replace a symlink.
     fd = os.open(args.ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as out:

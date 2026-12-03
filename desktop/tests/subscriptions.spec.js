@@ -15,9 +15,11 @@ async function setup(page, accounts = true) {
       native: { enabled: false, account_id: accounts ? 'a@example.test' : null, last_switch: {} },
       accounts: accounts ? ['a@example.test', 'b@example.test'].map((user, index) => ({ id: user, user, plan: 'pro', on: true, current: index === 1, cooldown_until: 0 })) : [] };
     window.__TAURI__ = { core: { invoke: async (cmd, args) => {
-      if (cmd === 'get_config') return { mode: 'official', connections: [], provider: '' };
+      if (cmd === 'get_config') return { mode: 'official', connections: [], provider: '', science_local_files: true };
+      if (cmd === 'read_logs') return { proxy: '', sandbox: '', team: '' };
       if (cmd === 'status') return { proxy: 'amber', sandbox: 'amber' };
       if (cmd === 'check_update') return { available: false };
+      if (cmd === 'open_official_browser') return '已在默认浏览器打开官方 Science。';
       if (cmd === 'app_version') return '0.8.17';
       if (cmd === 'subscription_manage') {
         if (args.operation === 'usage') {
@@ -28,11 +30,24 @@ async function setup(page, accounts = true) {
           return window.subscriptionUsageResult;
         }
         window.subscriptionCalls.push(args);
+        if (args.operation === 'open_file_link') {
+          if (window.fileLinkError) throw new Error(window.fileLinkError);
+          return { message: '已交给默认应用打开。' };
+        }
         if (args.operation === 'status') return window.subscriptionStatus;
         if (args.operation === 'sync_login') window.subscriptionStatus.native.account_id = args.params.id;
-        if (args.operation === 'hot_enable') { window.subscriptionStatus.hot_mode = true; window.subscriptionStatus.mode = 'auto'; }
+        if (args.operation === 'hot_enable') {
+          if (window.reconnectWait) await new Promise(resolve => { window.releaseReconnect = resolve; });
+          if (window.reconnectError) throw new Error(window.reconnectError);
+          Object.assign(window.subscriptionStatus, { hot_mode: true, mode: 'auto', gateway: true, connected: !window.reconnectUnverified, gateway_needs_update: false });
+          window.subscriptionStatus.science.running = true;
+        }
         if (args.operation === 'pause_switch') {
-          Object.assign(window.subscriptionStatus, { hot_mode: true, connected: true, mode: 'auto', preferred_id: args.params.id, next_account_id: args.params.id });
+          const accounts = window.subscriptionStatus.accounts;
+          const target = accounts.find(a => a.id === args.params.id);
+          const next = [target, ...accounts].find(a => !a.lapsed && a.cooldown_until <= Date.now() / 1000);
+          accounts.forEach(a => { a.current = a === target; });
+          Object.assign(window.subscriptionStatus, { hot_mode: true, connected: true, mode: 'auto', preferred_id: target.id, next_account_id: next?.id ?? null });
           return { message: '已保留会话状态，请回到原会话点击 Resume；没有自动重发请求。', resume_required: true };
         }
         if (args.operation === 'select') {
@@ -69,6 +84,32 @@ test('shows native identity instead of the different inference selection', async
   await expect(page.locator('.subscription-policy').first()).toContainText('重启');
 });
 
+test('opens a copied Science artifact link from either official account view', async ({ page }) => {
+  await setup(page);
+  const link = 'http://localhost:8000/projects/example/artifacts/fixture?v=old';
+  for (const hot of [false, true]) {
+    if (hot) await page.locator('#subscriptionHotEnable').click();
+    await page.getByLabel('更多打开方式').click();
+    await page.getByRole('button', { name: '在浏览器打开 Science' }).click();
+    await expect(page.locator('#notice')).toContainText('已在默认浏览器打开官方 Science');
+    await page.getByLabel('更多打开方式').click();
+    await page.getByRole('button', { name: '打开文件链接', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '打开 Science 文件链接' });
+    await dialog.getByLabel('文件链接', { exact: true }).fill(link);
+    if (!hot) {
+      await page.evaluate(() => { window.fileLinkError = '当前工作区找不到此版本'; });
+      await dialog.getByRole('button', { name: '用默认应用打开' }).click();
+      await expect(dialog.getByRole('alert')).toHaveText('当前工作区找不到此版本');
+      await page.evaluate(() => { window.fileLinkError = ''; });
+    }
+    await dialog.getByRole('button', { name: '用默认应用打开' }).click();
+    await expect(dialog).not.toBeVisible();
+    await expect(page.locator('#notice')).toContainText('已交给默认应用打开');
+  }
+  const calls = await page.evaluate(() => window.subscriptionCalls.filter(c => c.operation === 'open_file_link'));
+  expect(calls.map(c => c.params)).toEqual([{ link }, { link }, { link }]);
+});
+
 test('priority switches change the account without changing native login', async ({ page }) => {
   await setup(page);
   await page.locator('#subscriptionHotEnable').click();
@@ -94,9 +135,72 @@ test('disconnected hot mode does not claim routing is live', async ({ page }) =>
   await expect(page.locator('.subscription-routing')).toContainText('暂无回复记录');
 });
 
+test('reconnect explains a restart, allows cancellation, and reports verified progress', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    Object.assign(window.subscriptionStatus, { hot_mode: true, connected: false });
+    window.reconnectWait = true;
+  });
+  await page.locator('#refreshBtn').click();
+  const button = page.locator('#subscriptionHotReconnect');
+  await expect(page.locator('.subscription-reconnect')).toContainText('需要重启 Science 一次');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const card = await page.locator('.subscription-science').boundingBox(), box = await button.boundingBox();
+  expect(box.x - card.x).toBeGreaterThan(10);
+  expect(card.x + card.width - box.x - box.width).toBeGreaterThan(10);
+  await button.click();
+  await page.locator('#confirmDialog').getByRole('button', { name: '取消', exact: true }).click();
+  expect(await page.evaluate(() => window.subscriptionCalls.some(c => c.operation === 'hot_enable'))).toBe(false);
+  await button.click();
+  await page.locator('#confirmDialog').getByRole('button', { name: '确认', exact: true }).click();
+  await expect(button).toHaveText('正在连接…');
+  await expect(button).toBeDisabled();
+  await page.evaluate(() => window.releaseReconnect());
+  await expect(button).toHaveCount(0);
+  await expect(page.locator('[data-hot-priority]').first()).toBeEnabled();
+  expect(await page.evaluate(() => window.subscriptionCalls.find(c => c.operation === 'hot_enable').params)).toEqual({ restart_running: true });
+});
+
+test('gateway-only reconnect displays errors inline and checks state before claiming success', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    Object.assign(window.subscriptionStatus, { hot_mode: true, gateway: false });
+    window.reconnectError = '订阅网关端口被占用。';
+  });
+  await page.locator('#refreshBtn').click();
+  const bar = page.locator('.subscription-reconnect');
+  await expect(bar).toContainText('当前 Science 进程会继续运行');
+  await bar.getByRole('button').click();
+  await expect(bar.getByRole('alert')).toHaveText('订阅网关端口被占用。');
+  expect(await page.evaluate(() => window.subscriptionCalls.find(c => c.operation === 'hot_enable').params)).toEqual({ restart_running: false });
+  await page.evaluate(() => { window.reconnectError = ''; window.reconnectUnverified = true; });
+  await bar.getByRole('button').click();
+  await expect(bar.getByRole('alert')).toContainText('尚未确认路由连接');
+  await expect(page.locator('[data-hot-priority]').first()).toBeDisabled();
+});
+
+test('an older connected gateway can be updated without restarting Science', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => Object.assign(window.subscriptionStatus, { hot_mode: true, gateway_needs_update: true }));
+  await page.locator('#refreshBtn').click();
+  const button = page.getByRole('button', { name: '更新订阅网关' });
+  await expect(button).toBeVisible();
+  await button.click();
+  await expect(button).toHaveCount(0);
+  await expect(page.locator('#confirmDialog')).not.toBeVisible();
+  expect(await page.evaluate(() => window.subscriptionCalls.find(c => c.operation === 'hot_enable').params))
+    .toEqual({ restart_running: false });
+});
+
 test('pause handoff works with a disconnected busy gateway and requires an explicit action', async ({ page }) => {
   await setup(page);
-  await page.evaluate(() => Object.assign(window.subscriptionStatus, { hot_mode: true, connected: false, active_requests: 1 }));
+  await page.evaluate(() => {
+    const status = window.subscriptionStatus;
+    Object.assign(status, { hot_mode: true, connected: false, active_requests: 1 });
+    status.accounts[0].current = true;
+    status.accounts[0].cooldown_until = Date.now() / 1000 + 3600;
+    status.accounts[1].current = false;
+  });
   await page.locator('#refreshBtn').click();
   const button = page.getByRole('button', { name: '暂停并切换到 b@example.test', exact: true });
   await expect(button).toBeEnabled();
@@ -110,18 +214,46 @@ test('pause handoff works with a disconnected busy gateway and requires an expli
   await expect(page.locator('#notice')).toContainText('Resume');
   await expect(page.locator('.subscription-login-identity')).toContainText('a@example.test');
   await expect(page.getByRole('switch', { name: '优先消耗 b@example.test' })).toBeChecked();
+  await expect(page.locator('.subscription-routing > div').filter({ hasText: '下一次回复使用' })).toContainText('b@example.test');
   expect(await page.evaluate(() => window.subscriptionCalls.filter(c => c.operation !== 'status')))
     .toEqual([{ operation: 'pause_switch', params: { id: 'b@example.test' } }]);
 });
 
-test('pause handoff rejects unavailable targets and fits a narrow screen', async ({ page }) => {
+test('pause handoff accepts a cooling target and shows the available fallback', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => { window.subscriptionStatus.accounts[1].cooldown_until = Date.now() / 1000 + 3600; });
+  await page.locator('#refreshBtn').click();
+  const button = page.getByRole('button', { name: '暂停并切换到 b@example.test', exact: true });
+  const account = page.locator('.subscription-account').filter({ has: button });
+  await expect(account).toContainText('冷却中');
+  await button.click();
+  await expect(page.locator('#confirmBody')).toContainText('冷却结束后恢复优先');
+  await page.locator('#confirmDialog').getByRole('button', { name: '确认', exact: true }).click();
+  await expect(page.getByRole('switch', { name: '优先消耗 b@example.test' })).toBeChecked();
+  const next = page.locator('.subscription-routing > div').filter({ hasText: '下一次回复使用' });
+  await expect(next).toContainText('a@example.test');
+
+  await page.evaluate(() => {
+    const status = window.subscriptionStatus;
+    status.accounts[0].cooldown_until = Date.now() / 1000 + 3600;
+    status.next_account_id = null;
+  });
+  await page.locator('#refreshBtn').click();
+  await expect(next).toContainText('暂无可用账号');
+  await expect(button).toBeEnabled();
+  await page.evaluate(() => { window.subscriptionStatus.has_legacy_candidates = true; });
+  await page.locator('#refreshBtn').click();
+  await expect(next).toContainText('下一次请求核对旧冷却账号的额度');
+});
+
+test('pause handoff disables expired accounts and fits a narrow screen', async ({ page }) => {
   await setup(page);
   await page.evaluate(() => {
     window.subscriptionStatus.accounts[0].cooldown_until = Date.now()/1000 + 3600;
     window.subscriptionStatus.accounts[1].lapsed = true;
   });
   await page.locator('#refreshBtn').click();
-  await expect(page.getByRole('button', { name: '暂停并切换到 a@example.test', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '暂停并切换到 a@example.test', exact: true })).toBeEnabled();
   await expect(page.getByRole('button', { name: '暂停并切换到 b@example.test', exact: true })).toBeDisabled();
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
@@ -287,9 +419,9 @@ test('slow quota reads do not block switching or render into another page', asyn
   await expect(page.locator('#subscriptionUsageRefresh')).toBeDisabled();
   await page.locator('[data-subscription-id="b@example.test"]').click();
   await expect(page.locator('.subscription-routing')).toContainText('b@example.test');
-  await page.locator('[data-view="workbench"]').click();
+  await page.locator('button[data-view="logs"]').click();
   await page.evaluate(() => { window.resolveSubscriptionUsage(); });
-  await expect(page.locator('#content')).not.toContainText('Usage limits');
+  await expect(page.locator('#content')).not.toContainText('订阅额度');
 });
 
 test('manual quota failure preserves cached values without locking account actions', async ({ page }) => {
@@ -348,12 +480,26 @@ test('priority can be turned off without losing automatic fallback', async ({ pa
   await a.click();
   await expect(a).not.toBeChecked();
   await expect(page.getByRole('switch', {name:'优先消耗 b@example.test'})).not.toBeChecked();
-  await expect(page.locator('.subscription-policy')).toContainText('未指定优先账号');
-  await expect(page.locator('.subscription-policy')).toContainText('自动使用备用账号');
+  await expect(page.locator('.subscription-policy')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '开启自动切换' })).toHaveCount(0);
+  expect(await page.evaluate(() => window.subscriptionStatus.mode)).toBe('auto');
   expect(await page.evaluate(() => window.subscriptionCalls.filter(c => c.operation === 'priority'))).toEqual([
     {operation:'priority',params:{id:'a@example.test',enabled:true}},
     {operation:'priority',params:{id:'a@example.test',enabled:false}}
   ]);
+});
+
+test('legacy manual routing can resume automatic fallback in Science connection settings', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => { window.subscriptionStatus.hot_mode = true; });
+  await page.locator('#refreshBtn').click();
+  await expect(page.locator('.subscription-policy')).toHaveCount(0);
+  const enable = page.locator('.subscription-routing').getByRole('button', { name: '开启自动切换' });
+  await expect(enable).toBeEnabled();
+  await enable.click();
+  await expect(enable).toHaveCount(0);
+  expect(await page.evaluate(() => window.subscriptionStatus.mode)).toBe('auto');
+  expect(await page.evaluate(() => window.subscriptionCalls.filter(c => c.operation === 'auto'))).toHaveLength(1);
 });
 
 test('account menus dismiss outside, on Escape and when another opens', async ({ page }) => {
@@ -382,7 +528,7 @@ test('usage refreshes only at startup and by explicit refresh, never on timers o
   await page.getByRole('switch', {name:'优先消耗 a@example.test'}).click();
   await page.clock.fastForward(180000);
   await page.evaluate(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
-  await page.locator('[data-view="workbench"]').click();
+  await page.locator('button[data-view="logs"]').click();
   await page.locator('[data-view="subscriptions"]').click();
   expect(await page.evaluate(() => window.subscriptionUsageCalls)).toBe(1);
   await page.locator('#subscriptionUsageRefresh').click();

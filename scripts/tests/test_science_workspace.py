@@ -317,14 +317,6 @@ class WorkspaceTests(unittest.TestCase):
                 self.work.repo_add({'repo': repo})
                 request.assert_not_called()
 
-    def test_pricing_persists_and_rejects_invalid_values(self):
-        rates = dict(input=2.5, output=10, cache_read=0.25, cache_write=3)
-        self.work.run('pricing_save', {'model': 'test-model', 'rates': rates})
-        self.assertEqual(self.work.run('pricing_get', {})['pricing']['test-model'], rates)
-        for value in [-1, float('nan'), float('inf'), True, '5']:
-            with self.subTest(value=value), self.assertRaises(w.WorkspaceError):
-                self.work.run('pricing_save', {'model': 'test-model', 'rates': {**rates, 'input': value}})
-
     def test_symlinked_preferences_never_overwrite_target(self):
         self.config.mkdir(); outside = self.root / 'protected'; outside.write_text('{}')
         try: self.work.pref.symlink_to(outside)

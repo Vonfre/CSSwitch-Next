@@ -1,7 +1,7 @@
 {
   "name": "csswitch-next",
   "private": true,
-  "version": "0.9.1",
+  "version": "0.9.6",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
@@ -10,14 +10,18 @@
     "build": "tauri build",
     "preview": "node scripts/preview.mjs",
     "test:ui": "playwright test",
-    "check": "node --check src/main.js && node --check src/providers.js && node --check src/mcp.js && node --check src/skills.js && node --check src/agent-skills.js && node --check src/sessions.js && node --check src/reader.js && node --check src/usage.js && node --check src/updater.js && node --check ../scripts/science-zh.js && node --check ../scripts/science-files.js && node --check ../scripts/science-status.js && node --check ../scripts/science-model-compat.js && node --check src/compatibility.js && node --check src/ui.js && node --check src/settings.js && node --check src/subscriptions.js && node --check src/environment.js",
+    "check": "npm run build:shell && node --check src/navigation.js && node --check src/main.js && node --check src/providers.js && node --check src/mcp.js && node --check src/skills.js && node --check src/agent-skills.js && node --check src/sessions.js && node --check src/team.js && node --check src/reader.js && node --check src/updater.js && node --check ../scripts/science-zh.js && node --check ../scripts/science-files.js && node --check ../scripts/science-status.js && node --check ../scripts/science-model-compat.js && node --check src/compatibility.js && node --check src/ui.js && node --check src/ssh-approvals.js && node --check src/settings.js && node --check src/subscriptions.js && node --check src/environment.js",
     "build:mcp": "node scripts/build-mcp.mjs",
     "build:mac": "tauri build --bundles app,dmg",
-    "build:windows": "tauri build --bundles nsis --config src-tauri/tauri.windows.conf.json"
+    "build:windows": "tauri build --bundles nsis --config src-tauri/tauri.windows.conf.json",
+    "build:shell": "node scripts/build-shell.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.56.1",
-    "@tauri-apps/cli": "^2.12.2"
+    "@tauri-apps/cli": "^2.12.2",
+    "esbuild": "0.25.12",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   },
   "dependencies": {
     "dompurify": "3.3.3",

@@ -93,32 +93,35 @@ pub fn local_settings(home: &Path) -> Result<(PathBuf, toml::Value), String> {
     Ok((data, settings))
 }
 
+#[cfg(windows)]
+pub fn windows_layout_paths(home: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    // Use the same read-only resolver as the subscription manager.
+    let python = super::proc::find_exe("python3").ok_or("查找 Science 目录需要内置 Python。")?;
+    let mut child = crate::platform::command(python)
+        .args(["-I", "-c", include_str!("../../../scripts/science_paths.py")])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|_| "无法启动 Science 目录识别组件。")?;
+    let request = serde_json::to_vec(&serde_json::json!({"home": home})).map_err(|e| e.to_string())?;
+    if child.stdin.take().unwrap().write_all(&request).is_err() {
+        let _ = child.kill(); let _ = child.wait();
+        return Err("无法发送 Science 目录查询。".into());
+    }
+    let out = child.wait_with_output().map_err(|_| "Science 目录识别未完成。")?;
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "Science 目录识别返回无效。")?;
+    if result["ok"].as_bool() != Some(true) {
+        return Err(result["message"].as_str().unwrap_or("无法确定 Science 数据目录。").into());
+    }
+    let path = |key: &str| -> Result<PathBuf, String> {
+        result["value"][key].as_str().map(PathBuf::from).ok_or("Science 目录识别返回不完整。".into())
+    };
+    Ok((path("data")?, path("auth")?, path("config")?))
+}
+
 fn local_layout(home: &Path) -> Result<(PathBuf, PathBuf, toml::Value), String> {
     #[cfg(windows)]
     {
-        // Embed the same read-only resolver used by subscriptions so installed
-        // builds cannot select different history directories in the two pages.
-        let python = super::proc::find_exe("python3").ok_or("查找 Science 目录需要内置 Python。")?;
-        let mut child = crate::platform::command(python)
-            .args(["-I", "-c", include_str!("../../../scripts/science_paths.py")])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|_| "无法启动 Science 目录识别组件。")?;
-        let request = serde_json::to_vec(&serde_json::json!({"home": home})).map_err(|e| e.to_string())?;
-        if child.stdin.take().unwrap().write_all(&request).is_err() {
-            let _ = child.kill(); let _ = child.wait();
-            return Err("无法发送 Science 目录查询。".into());
-        }
-        let out = child.wait_with_output().map_err(|_| "Science 目录识别未完成。")?;
-        let result: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "Science 目录识别返回无效。")?;
-        if result["ok"].as_bool() != Some(true) {
-            return Err(result["message"].as_str().unwrap_or("无法确定 Science 数据目录。").into());
-        }
-        let path = |key: &str| -> Result<PathBuf, String> {
-            result["value"][key].as_str().map(PathBuf::from).ok_or("Science 目录识别返回不完整。".into())
-        };
-        let data = path("data")?;
-        let auth = path("auth")?;
-        let mut settings: toml::Value = match read_private(&path("config")?)? {
+        let (data, auth, config) = windows_layout_paths(home)?;
+        let mut settings: toml::Value = match read_private(&config)? {
             Some(s) => toml::from_str(s.trim_start_matches('\u{feff}')).map_err(|_| "Science config.toml 格式不正确。")?,
             None => toml::Value::Table(Default::default()),
         };

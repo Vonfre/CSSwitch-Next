@@ -96,8 +96,8 @@ test('dense connector list keeps controls compact and contextual help inside a n
   expect(bounds.x).toBeGreaterThanOrEqual(0); expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);
   await page.keyboard.press('Escape');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await expect(page.locator('#addMcp')).toHaveCSS('background-color', 'rgb(237, 237, 237)');
-  await expect(page.locator('#localMcpToggle')).toHaveCSS('background-color', 'rgb(237, 237, 237)');
+  await expect(page.locator('#addMcp')).toHaveCSS('background-color', 'rgb(234, 88, 12)');
+  await expect(page.locator('#localMcpToggle')).toHaveCSS('background-color', 'rgb(234, 88, 12)');
   await page.screenshot({ path: '../artifacts/mcp-redesign-mobile.png', animations: 'disabled' });
 });
 

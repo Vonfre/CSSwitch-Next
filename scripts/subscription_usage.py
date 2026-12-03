@@ -9,18 +9,21 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
 
 from cryptography.fernet import Fernet
-from subscription_store import SubscriptionError, private_read, private_write
+from subscription_store import SubscriptionError, finite_number, private_read, private_write, quota_cache_recent
 from subscription_platform import linked, protect, lock_file
 from science_native_switch import NativeSwitcher
-from subscription_gateway import CLIENT_ID, TOKEN_URL, NoRedirect
+from subscription_gateway import CLIENT_ID, TOKEN_URL, NoRedirect, retry_delay
 
 USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 CACHE_SECONDS = 60
+RECOVERY_BATCH_SIZE = 2
+RECOVERY_WAIT_SECONDS = 4
 WINDOWS = (('five_hour', '5 小时'), ('seven_day', '一周'),
            ('seven_day_fable', '一周 Fable'), ('seven_day_opus', '一周 Opus'), ('seven_day_sonnet', '一周 Sonnet'))
 
@@ -211,8 +214,7 @@ class UsageService:
                 status, message = 'forbidden', '官方拒绝额度查询（HTTP 403），请稍后重试或重新授权。'
             elif error.code == 429:
                 status, message = 'rate_limited', '官方查询限频，请稍后手动刷新。'
-                try: delay = min(900, max(60, float(error.headers.get('Retry-After', 120))))
-                except (TypeError, ValueError): delay = 120
+                delay = max(60, retry_delay(error.headers)) if error.headers and error.headers.get('Retry-After') else 120
                 result['retry_at'] = now + delay
             result.update(status=status, message=message)
             error.close()
@@ -225,17 +227,54 @@ class UsageService:
         result.setdefault('windows', [])
         return result
 
-    def refresh(self, ident=None, force=False):
+    def recovery_targets(self, snapshot, cached, requested):
+        now = time.time()
+        eligible = self.store.legacy_candidate_ids(snapshot, now=now)
+        targets = []
+        for ident in eligible:
+            if ident not in requested:
+                continue
+            entry = cached.get(ident, {})
+            if not isinstance(entry, dict):
+                continue
+            account = snapshot['accounts'][ident]
+            claim = account.get('legacy_probe') or {}
+            after = claim.get('rejected_at', 0) if claim.get('until') == account['cooldown_until'] else 0
+            retry = entry.get('retry_at', 0)
+            if not finite_number(retry) or retry > now:
+                continue
+            if quota_cache_recent(entry, now, after=after):
+                # The last observation became stale if an observed window reset
+                # after that read, even when it is still inside the cache TTL.
+                windows = entry.get('windows')
+                if not isinstance(windows, list) or not any(
+                    isinstance(w, dict) and finite_number(w.get('resets_at'))
+                    and entry['fetched_at'] < w['resets_at'] <= now for w in windows
+                ):
+                    continue
+            targets.append(ident)
+            if len(targets) == RECOVERY_BATCH_SIZE:
+                break
+        return targets
+
+    def refresh(self, ident=None, force=False, *, recovery_ids=None):
         try:
             with try_lock(self.store.root / '.usage.lock'):
                 cached = self.cache()
                 snapshot = self.store.snapshot()
                 accounts = snapshot['accounts']
-                if cached.get('_revision') != snapshot['revision']:
+                if recovery_ids is None and cached.get('_revision') != snapshot['revision']:
                     cached = {key: {**value, 'retry_at': value.get('retry_at', 0) if value.get('status') == 'rate_limited' else 0} for key, value in cached.items() if key in accounts}
                 if ident is not None and ident not in accounts:
                     raise SubscriptionError('账号不存在。')
-                targets = {ident: accounts[ident]} if ident else accounts
+                if recovery_ids is None:
+                    targets = {ident: accounts[ident]} if ident else accounts
+                else:
+                    # Recheck after obtaining the shared usage lock. Switching accounts,
+                    # a simultaneous manual refresh, or a request may have resolved it.
+                    targets = {key: accounts[key] for key in self.recovery_targets(snapshot, cached, recovery_ids)}
+                    if not targets:
+                        return
                 if force:
                     for key in targets:
                         if cached.get(key, {}).get('status') == 'ok':
@@ -250,7 +289,46 @@ class UsageService:
                 current = latest['accounts']
                 updated = {ident: value for ident, value in updated.items() if ident in current}
                 # If authorization changed in flight, retry on the next read.
-                private_write(self.path, json.dumps({**updated, '_revision': snapshot['revision']}).encode())
+                revision = snapshot['revision'] if recovery_ids is None else cached.get('_revision', snapshot['revision'])
+                private_write(self.path, json.dumps({**updated, '_revision': revision}).encode())
+                if recovery_ids is not None:
+                    return
                 return {'accounts': self.public(updated), 'refresh_seconds': CACHE_SECONDS}
         except BlockingIOError:
+            if recovery_ids is not None:
+                return
             return {'accounts': self.public(), 'refresh_seconds': CACHE_SECONDS}
+
+
+class RecoveryUsageRefresh:
+    """Coalesce on-demand official quota reads and bound the wait on the chat path."""
+    def __init__(self, store, *, service=None):
+        self.store = store
+        self.service = service
+        self.lock = threading.Lock()
+        self.in_flight = None
+
+    def refresh(self, ids, *, timeout=RECOVERY_WAIT_SECONDS):
+        if not ids:
+            return
+        if self.service is None and (self.store.root.name != 'subscriptions' or self.store.root.parent.name != '.csswitch-next'):
+            return
+        with self.lock:
+            done = self.in_flight
+            if done is None or done.is_set():
+                done = threading.Event()
+                self.in_flight = done
+                threading.Thread(target=self._run, args=(set(ids), done), daemon=True).start()
+        done.wait(timeout)
+
+    def _run(self, requested, done):
+        try:
+            if self.service is None:
+                from science_hot_switch import manager_for
+                self.service = UsageService(manager_for(self.store))
+            self.service.refresh(recovery_ids=requested)
+        except (OSError, SubscriptionError, ValueError):
+            # A missing or unreadable cache cannot authorize a probe.
+            pass
+        finally:
+            done.set()

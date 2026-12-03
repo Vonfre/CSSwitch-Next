@@ -214,6 +214,6 @@ test('unknown saved fonts fall back safely and settings fit each font at narrow 
   await page.locator('#fontPreference').selectOption('system');
   await page.screenshot({ path: '../artifacts/settings-0.8.3-light.png', fullPage: true });
   await page.locator('#themePreference').selectOption('dark');
-  await expect(page.locator('#checkUpdateBtn')).toHaveCSS('background-color', 'rgb(41, 41, 41)');
+  await expect(page.locator('#checkUpdateBtn')).toHaveCSS('background-color', 'rgb(38, 38, 42)');
   await page.screenshot({ path: '../artifacts/settings-0.8.3-dark.png', fullPage: true, animations: 'disabled' });
 });

@@ -46,6 +46,21 @@ class EnvironmentMonitorTests(unittest.TestCase):
         self.monitor.manage('tick')
         self.assertEqual(self.requester.call_count, 11)  # IP intelligence cached for 24 hours.
 
+    def test_official_entry_rechecks_each_visit_and_honors_saved_preference(self):
+        self.monitor.manage('enter')
+        self.now += 1
+        self.monitor.manage('enter')
+        self.assertEqual(self.requester.call_count, 11)
+        self.monitor.manage('configure', False)
+        self.network.reset_mock()
+        self.requester.reset_mock()
+        reopened = env.Monitor(self.monitor.root, requester=self.requester, network=self.network)
+        self.assertFalse(reopened.manage('enter')['enabled'])
+        self.network.assert_not_called()
+        self.requester.assert_not_called()
+        reopened.manage('refresh')
+        self.assertTrue(self.requester.called)
+
     def test_manual_refresh_detects_new_exit_within_60_seconds_with_same_proxy_config(self):
         first = self.monitor.manage('refresh')
         self.now += 2

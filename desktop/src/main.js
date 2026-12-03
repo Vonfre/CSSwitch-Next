@@ -12,8 +12,8 @@ const templates = {
   ollama: { name: 'Ollama', protocol: 'openai', base_url: 'http://127.0.0.1:11434/v1', model: '' },
 };
 const templateIcons = { custom: 'sliders-horizontal', deepseek: 'sparkles', qwen: 'shapes', openrouter: 'route', openai: 'aperture', anthropic: 'asterisk', ollama: 'hard-drive' };
-const state = { config: null, runtime: { proxy: 'amber', sandbox: 'amber' }, view: 'workbench', selected: null,
-  draft: null, dirty: false, search: '', filter: 'all', sort: 'active', busy: false, usage: [], logs: { proxy: '', sandbox: '' }, logTab: 'proxy', verified: {}, diagnostics: null, catalogs: {}, catalogAttempts: new Set(), preset: 'custom', modelTarget: null, catalogRequest: 0, catalogBusy: false, testing: null, draftTest: null };
+const state = { config: null, runtime: { proxy: 'amber', sandbox: 'amber' }, view: null, selected: null,
+  draft: null, dirty: false, search: '', filter: 'all', sort: 'active', busy: false, logs: { proxy: '', sandbox: '', team: '' }, logTab: 'proxy', verified: {}, diagnostics: null, catalogs: {}, catalogAttempts: new Set(), preset: 'custom', modelTarget: null, catalogRequest: 0, catalogBusy: false, testing: null, draftTest: null };
 const native = () => Boolean(window.__TAURI__?.core?.invoke);
 const icons = () => {
   if (!window.lucide) return;
@@ -27,7 +27,16 @@ const fmt = (n) => new Intl.NumberFormat('zh-CN').format(n || 0);
 
 async function call(command, args = {}) {
   if (!native()) throw new Error('请在 CSSwitch Next 桌面应用中执行此操作。');
-  return window.__TAURI__.core.invoke(command, args);
+  const result = await window.__TAURI__.core.invoke(command, args);
+  if ((command === 'team_manage' && args.operation === 'archive_import') ||
+      (command === 'subscription_manage' && ['switch', 'recover', 'sync_login', 'pause_switch'].includes(args.operation))) {
+    invalidateCatalog('sessions');
+  }
+  if (['one_click_login', 'stop_all'].includes(command)) {
+    invalidateCatalog('mcp');
+    invalidateCatalog('skills');
+  }
+  return result;
 }
 
 let noticeTimer;
@@ -72,9 +81,9 @@ async function action(fn) {
   } catch (e) { notice(String(e.message || e), true); }
   finally {
     state.busy = false;
-    $('#refreshBtn').classList.remove('spin');
+    $('#refreshBtn').classList.toggle('spin', viewLoading);
     document.body.classList.remove('busy');
-    $('#content').setAttribute('aria-busy', 'false');
+    $('#content').setAttribute('aria-busy', String(viewLoading));
     $('#content').inert = false;
     $('#editor').inert = false;
   }
@@ -154,8 +163,8 @@ function download(name, data, type) {
 }
 
 function renderLogs() {
-  $('#content').innerHTML = `<div class="log-toolbar"><div class="segmented" role="group" aria-label="日志来源"><button data-log="proxy" class="${state.logTab === 'proxy' ? 'active' : ''}">本地网关</button><button data-log="sandbox" class="${state.logTab === 'sandbox' ? 'active' : ''}">Science</button></div><div class="actions"><button class="icon-btn" id="downloadLogs" title="下载当前日志" aria-label="下载当前日志">${icon('download')}</button><button class="btn" id="folderBtn">${icon('folder-open')}打开日志目录</button></div></div><pre id="logText"></pre>`;
-  $('#logText').textContent = state.logs[state.logTab] || '暂无日志。';
+  $('#content').innerHTML = `<div class="log-toolbar"><div class="segmented" role="group" aria-label="日志来源"><button data-log="proxy" class="${state.logTab === 'proxy' ? 'active' : ''}">本地网关</button><button data-log="sandbox" class="${state.logTab === 'sandbox' ? 'active' : ''}">Science</button><button data-log="team" class="${state.logTab === 'team' ? 'active' : ''}">团队 SFTP</button></div><div class="actions"><button class="icon-btn" id="downloadLogs" title="下载当前日志" aria-label="下载当前日志">${icon('download')}</button><button class="btn" id="folderBtn">${icon('folder-open')}打开日志目录</button></div></div><pre id="logText"></pre>`;
+  $('#logText').textContent = (state.logTab === 'team' ? teamLogText(state.logs.team) : state.logs[state.logTab]) || (viewLoading && !viewLoadedAt.has('logs') ? '正在载入日志…' : '暂无日志。');
   document.querySelectorAll('[data-log]').forEach((b) => { b.onclick = () => { state.logTab = b.dataset.log; renderLogs(); }; });
   $('#folderBtn').onclick = () => action(() => call('open_logs'));
   $('#downloadLogs').disabled = !state.logs[state.logTab];
@@ -167,84 +176,122 @@ function renderLogs() {
 let viewRequest = 0;
 let viewLoading = false;
 const viewReads = new Map();
+const viewLoadedAt = new Map();
+// These three lists scan local history, skill directories or the Science connector catalog.
+const catalogViews = new Set(['sessions', 'skills', 'mcp']);
+const catalogFreshMs = 30_000;
+let workspaceGeneration = 0;
+
+function invalidateCatalog(view) {
+  if (viewLoadedAt.has(view)) viewLoadedAt.set(view, -Infinity);
+  const read = viewReads.get(view);
+  if (read) read.generation = null;
+}
+
 function loadView(view, refresh = false) {
-  if (viewReads.has(view)) return viewReads.get(view);
-  const pending = (async () => {
+  let key = view;
+  if (view === 'team') key = refresh ? 'team-check' : 'team-status';
+  if (view === 'environment') key = `environment-${environmentState.entry}`;
+  const previous = viewReads.get(key);
+  if (previous?.generation === workspaceGeneration) return previous.promise;
+  const generation = workspaceGeneration;
+  const entry = { generation, promise:null };
+  viewReads.set(key, entry);
+  entry.promise = (async () => {
+    // A scan from the other workspace must finish before this one updates shared state.
+    if (previous) await previous.promise.catch(() => {});
+    if (generation !== workspaceGeneration) return;
     if (view === 'subscriptions') await loadSubscriptions();
     else if (view === 'environment') await loadEnvironment(refresh);
-    else if (['mcp', 'skills', 'sessions'].includes(view)) await ({ mcp: loadMcp, skills: loadSkills, sessions: loadSessions })[view](refresh);
+    else if (['mcp', 'skills', 'sessions', 'team'].includes(view)) await ({ mcp: loadMcp, skills: loadSkills, sessions: loadSessions, team: loadTeam })[view](refresh);
     else if (native()) {
       if (view === 'workbench' && refresh) { await loadConfig(); await refreshRuntime(true); }
-      if (view === 'usage') await loadUsage();
       if (view === 'logs') state.logs = await call('read_logs');
-      if (view === 'settings') state.diagnostics = await call('diagnostics');
+      if (view === 'settings') await loadDiagnostics();
     }
-  })().finally(() => { viewReads.delete(view); });
-  viewReads.set(view, pending);
-  return pending;
+    if (generation === workspaceGeneration && entry.generation === generation && viewReads.get(key) === entry) {
+      const failed = (view === 'mcp' && mcpState.error) || (view === 'sessions' && sessionsState.error) ||
+        (view === 'skills' && (skillsState.error || agentLibrary.error));
+      viewLoadedAt.set(view, failed ? -Infinity : Date.now());
+    }
+  })().finally(() => { if (viewReads.get(key) === entry) viewReads.delete(key); });
+  return entry.promise;
+}
+
+function paintView(view) {
+  const render = { workbench: renderWorkbench, subscriptions: renderSubscriptions, environment: renderEnvironment,
+    mcp: renderMcp, skills: renderSkills, sessions: renderSessions, team: renderTeam, logs: renderLogs, settings: renderSettings };
+  // Searches are usable while the list refreshes. Keep the caret when replacing its rows.
+  const input = document.activeElement;
+  const search = input?.matches('#content input[type="search"]') ? { id:input.id, start:input.selectionStart, end:input.selectionEnd } : null;
+  render[view]();
+  const next = search && document.getElementById(search.id);
+  if (next) { next.focus({ preventScroll:true }); next.setSelectionRange(search.start, search.end); }
 }
 
 async function readView(view, refresh = false) {
   const request = ++viewRequest;
-  viewLoading = true;
-  $('#content').setAttribute('aria-busy', 'true');
-  $('#refreshBtn').classList.add('spin');
-  $('#content').innerHTML = '<div class="empty" role="status">正在读取数据…</div>';
+  const content = $('#content');
+  const loadedAt = viewLoadedAt.get(view);
+  const fresh = !refresh && catalogViews.has(view) && loadedAt !== undefined && Date.now() - loadedAt < catalogFreshMs;
+  const ready = loadedAt !== undefined || ['settings', 'environment', 'workbench', 'sessions', 'logs'].includes(view);
+  viewLoading = !fresh;
+  content.setAttribute('aria-busy', String(viewLoading));
+  $('#refreshBtn').classList.toggle('spin', viewLoading);
+  if (!refresh) {
+    if (ready) paintView(view);
+    else content.innerHTML = `<div class="view-placeholder" role="status" aria-label="正在载入${esc(pages[view][0])}"><span></span><span></span><span></span></div>`;
+  }
+  if (fresh) return;
+  const oldSubscriptions = subscriptions;
+  const oldTeam = view === 'team' && !teamWorking() && JSON.stringify([teamState.connection, teamState.error]);
   try {
     await loadView(view, refresh);
-    // A late response from a page we left must never replace the current page.
     if (request !== viewRequest || state.view !== view) return;
-    ({ workbench: renderWorkbench, subscriptions: renderSubscriptions, environment: renderEnvironment, mcp: renderMcp, skills: renderSkills,
-       sessions: renderSessions, usage: renderUsage, logs: renderLogs, settings: renderSettings })[view]();
+    if (view === 'settings') renderSettingsDiagnostics();
+    else if (view === 'logs' && $('#logText')) {
+      $('#logText').textContent = (state.logTab === 'team' ? teamLogText(state.logs.team) : state.logs[state.logTab]) || '暂无日志。';
+      $('#downloadLogs').disabled = !state.logs[state.logTab];
+    } else if (view !== 'workbench' || refresh) {
+      const unchangedAccounts = !refresh && ready && view === 'subscriptions' && JSON.stringify(oldSubscriptions) === JSON.stringify(subscriptions);
+      const unchangedTeam = !refresh && ready && view === 'team' && oldTeam === JSON.stringify([teamState.connection, teamState.error]);
+      if (!unchangedAccounts && !unchangedTeam) paintView(view);
+    }
     if (view === 'subscriptions') { if (refresh) refreshSubscriptionUsage(); else initializeSubscriptionUsage(); }
   } catch (e) {
-    if (request === viewRequest) {
-      $('#content').innerHTML = '<div class="empty">读取失败，请点击刷新重试。</div>';
+    if (request === viewRequest && state.view === view) {
+      if (!ready) content.innerHTML = '<div class="empty">读取失败，请点击刷新重试。</div>';
       notice(String(e.message || e), true);
     }
   } finally {
     if (request === viewRequest) {
       viewLoading = false;
-      $('#content').setAttribute('aria-busy', 'false');
-      $('#refreshBtn').classList.remove('spin');
+      content.setAttribute('aria-busy', String(state.busy));
+      $('#refreshBtn').classList.toggle('spin', state.busy);
     }
   }
 }
 
-async function showView(view) {
-  if (state.busy || !state.config || view === state.view) return;
-  if (state.dirty && view !== state.view) {
-    if (!await confirmAction('放弃未保存的修改？', '离开工作台会丢弃当前表单的修改。')) return;
-    state.dirty = false; state.draft = null; state.selected = state.config.provider;
-  }
-  closeHelp(); notice('');
-  state.view = view;
-  updateEnvironmentIndicators();
-  $('#launchHelp').hidden = true;
-  document.body.dataset.view = view;
-  document.body.classList.remove('session-detail');
-  document.querySelectorAll('.nav-item').forEach(b => {
-    b.classList.toggle('active', b.dataset.view === view);
-    if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
-  });
-  $('#pageTitle').textContent = { workbench: '提供商', subscriptions: '订阅账号', environment: '环境检测', mcp: 'MCP 管理', skills: 'Skills 管理', sessions: '会话管理', usage: '用量统计', logs: '运行日志', settings: '设置' }[view];
-  await readView(view);
-}
-
-document.querySelectorAll('.nav-item[data-view]').forEach((b) => { b.onclick = () => showView(b.dataset.view); });
+bindNavigation();
 $('#launchDiagnostics').onclick = () => showView('settings');
 $('#launchLogs').onclick = () => showView('logs');
+const compactSidebar = matchMedia('(min-width: 681px) and (max-width: 959px)');
 function applySidebarMode() {
-  const collapsed = document.documentElement.dataset.sidebar === 'collapsed';
-  $('#sidebarToggle').setAttribute('aria-label', collapsed ? '展开导航' : '收起导航');
-  $('#sidebarToggle').setAttribute('aria-expanded', String(!collapsed));
-  document.querySelectorAll('.nav-item').forEach(b => { b.title = b.textContent.trim(); });
+  const preference = localStorage.getItem('csswitch-sidebar');
+  const collapsed = preference ? preference === 'collapsed' : compactSidebar.matches;
+  document.documentElement.dataset.sidebar = collapsed ? 'collapsed' : 'expanded';
+  const label = collapsed ? '展开导航' : '收起导航';
+  const toggle = $('#sidebarToggle');
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+  toggle.setAttribute('aria-expanded', String(!collapsed));
 }
-document.documentElement.dataset.sidebar = localStorage.getItem('csswitch-sidebar') || 'expanded';
 applySidebarMode();
+compactSidebar.addEventListener('change', applySidebarMode);
 $('#sidebarToggle').onclick = () => {
   const value = document.documentElement.dataset.sidebar === 'collapsed' ? 'expanded' : 'collapsed';
-  document.documentElement.dataset.sidebar = value; localStorage.setItem('csswitch-sidebar',value); applySidebarMode();
+  localStorage.setItem('csswitch-sidebar', value);
+  applySidebarMode();
 };
 $('#themeBtn').onclick = () => {
   const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -270,11 +317,11 @@ async function init() {
       state.config = { provider: '', mode: 'proxy', proxy_port: 18992, sandbox_port: 8991, connections: [] };
       state.selected = '';
     }
-    $('#content').setAttribute('aria-busy', 'false'); renderWorkbench();
+    const landing = modeHome();
+    const ready = enterView(landing);
     if (native() && state.config.mode !== 'official') refreshRuntime().catch(() => {});
     initUpdater();
-    initEnvironment();
-    if (native()) initializeSubscriptionUsage();
+    await ready;
   } catch (e) { $('#content').innerHTML = '<div class="empty">无法读取配置，请检查本地配置文件。</div>'; notice(String(e), true); }
 }
 init();

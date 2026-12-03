@@ -21,6 +21,22 @@ class LocalFilesTests(unittest.TestCase):
             {'artifact_id': 'art_1', 'version_id': 'v1', 'file_path': str(self.old)}])
     def tearDown(self):
         self.temp.cleanup()
+    def test_native_copy_link_selects_exact_project_artifact_and_version(self):
+        link = 'http://localhost:8000/projects/proj_example/artifacts/art_1'
+        self.assertEqual(files.parse_artifact_link(link + '?v=v1'), ('proj_example', 'art_1', 'v1'))
+        self.assertEqual(files.parse_artifact_link(link), ('proj_example', 'art_1', None))
+        self.meta.update(id='art_1', project_id='proj_example')
+        path, _ = files.resolve_artifact({**self.payload, 'versionId': 'v1'}, self.request, project='proj_example')
+        self.assertEqual(path, self.old.resolve())
+        with self.assertRaises(files.FileActionError):
+            files.resolve_artifact(self.payload, self.request, project='other_project')
+    def test_links_with_unknown_destinations_paths_or_versions_are_rejected(self):
+        link = 'http://localhost:8000/projects/p/artifacts/a'
+        for invalid in ('/tmp/report.docx', link.replace('localhost:', 'example.test:'),
+                        link.replace('localhost:', 'admin@localhost:'), link + '/%2e%2e',
+                        link + '?v=', link + '?v=x&v=y', link + '?version=wrong', link + '#v=old'):
+            with self.subTest(link=invalid), self.assertRaises(files.FileActionError):
+                files.parse_artifact_link(invalid)
     def test_current_storage_is_used_without_guessing_or_downloading(self):
         path, _ = files.resolve_artifact(self.payload, self.request)
         self.assertEqual(path, self.current.resolve())

@@ -84,13 +84,17 @@ class Manager:
         except Exception:
             return None
 
+    def gateway_needs_update(self, health):
+        from subscription_gateway import GATEWAY_VERSION, ROUTING_REVISION
+        return bool(health and (health.get('version') != GATEWAY_VERSION or
+                                health.get('routing_revision') != ROUTING_REVISION))
+
     def ensure_gateway(self, allow_native=False):
         if self.store.snapshot().get('native_mode') and not allow_native:
             raise SubscriptionError('当前使用 Science 原生登录，模型请求直接访问官方服务，无需订阅网关。')
         health = self.health()
         if health:
-            from subscription_gateway import USER_AGENT
-            if health.get('version') == USER_AGENT.split('/')[-1]:
+            if not self.gateway_needs_update(health):
                 return
             if health.get('active_requests'):
                 raise SubscriptionError('订阅服务需要更新，当前回复完成后再试。Science 无需重启。')
@@ -149,11 +153,12 @@ class Manager:
         confirmed = bool(last and last.get('revision') == public['revision']
                          and any(a['current'] and a['id'] == last.get('account_id') for a in public['accounts']))
         from science_native_switch import NativeSwitcher
-        native = NativeSwitcher(self).summary() if self.science is not None else {}
+        native = NativeSwitcher(self).summary(science) if self.science is not None else {}
         return {**public, 'installed': self.science is not None, 'native': native,
                 'hot_supported': not WINDOWS,
                 'data_dir': self.layout['data'], 'history_found': self.layout['history_found'],
-                'gateway': bool(health), 'active_requests': health.get('active_requests', 0) if health else 0,
+                'gateway': bool(health), 'gateway_needs_update': self.gateway_needs_update(health),
+                'active_requests': health.get('active_requests', 0) if health else 0,
                 'science': science, 'connected': self.owned(science), 'last_inference': last,
                 'live_validation': 'confirmed' if confirmed else 'pending'}
 
@@ -205,6 +210,8 @@ class Manager:
 
     def manage(self, operation, params=None):
         params = params or {}
+        if operation == 'open_file_link':
+            return self.open_file_link(params)
         if operation == 'usage':
             from subscription_usage import UsageService
             return UsageService(self).refresh(params.get('id'), params.get('force') is True)
@@ -221,7 +228,7 @@ class Manager:
             return NativeSwitcher(self).switch(params.get('id'))
         if operation in ('hot_enable', 'hot_disable'):
             from science_hot_switch import configure
-            return configure(self, operation == 'hot_enable')
+            return configure(self, operation == 'hot_enable', restart_running=params.get('restart_running', True) is True)
         if operation == 'recover':
             from science_native_switch import NativeSwitcher
             return NativeSwitcher(self).recover()
@@ -253,6 +260,36 @@ class Manager:
             self.open_url(url)
             return {'message': '已打开官方授权页。完成后刷新账号列表；添加第二个账号时请在官方页面切换登录。'}
         raise SubscriptionError('未知订阅管理操作。')
+
+    def open_file_link(self, params):
+        from science_local_files import FileActionError, authenticated_record, open_artifact, parse_artifact_link
+        from science_native_switch import NativeSwitcher
+        config = Path(os.environ.get('CSSWITCH_DATA_DIR', self.store.root.parent)) / 'config.json'
+
+        def enabled():
+            try:
+                value = json.loads(config.read_text(encoding='utf-8'))
+                return isinstance(value, dict) and value.get('mode') == 'official' and value.get('science_local_files') is True
+            except (OSError, ValueError):
+                return False
+
+        if not enabled():
+            raise SubscriptionError('请在官方账号模式的设置中开启「本地文件打开」。')
+        try:
+            project, artifact, version = parse_artifact_link(params.get('link'))
+            if params.get('action', 'open') != 'open':
+                raise SubscriptionError('此入口仅用于通过默认应用打开 Science 文件。')
+            science = self.science_state()
+            if not science.get('running') or not science.get('port'):
+                raise SubscriptionError('请先打开官方 Science，再打开文件链接。')
+            opener, origin = NativeSwitcher(self).local_client(science['port'])
+            return open_artifact({'artifactId': artifact, 'versionId': version, 'action': 'open'},
+                                 lambda endpoint: authenticated_record(opener, origin, endpoint),
+                                 enabled, project=project)
+        except FileActionError as error:
+            raise SubscriptionError(str(error)) from None
+        except (OSError, ValueError):
+            raise SubscriptionError('无法连接当前的官方 Science，请检查登录状态后重试。') from None
 
     def open_url(self, url):
         if WINDOWS:

@@ -12,10 +12,10 @@ function skillOrigin(s) {
   return candidates.length === 1 ? candidates[0] : null;
 }
 async function loadSkills() {
-  skillsState.error = ''; skillsState.degraded = false; skillsState.localImportAvailable = false; skillsState.customAllowed = true; skillsState.warnings = [];
-  skillsState.installed = []; skillsState.discovered = []; skillsState.repos = [];
   if (!native()) { skillsState.error = '请在桌面应用中管理 Skills。'; return; }
   const [catalog, discovery] = await Promise.allSettled([mcpCall('skills_list'), workspaceCall('skills_discover'), loadAgentLibrary()]);
+  skillsState.error = ''; skillsState.degraded = false; skillsState.localImportAvailable = false; skillsState.customAllowed = true; skillsState.warnings = [];
+  skillsState.installed = []; skillsState.discovered = []; skillsState.repos = [];
   if (catalog.status === 'fulfilled') {
     skillsState.installed = (catalog.value.skills || []).filter(s => !s.userHidden);
     skillsState.degraded = Boolean(catalog.value.degraded);

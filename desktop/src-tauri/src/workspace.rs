@@ -3,12 +3,20 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::RwLock;
 
-static OPERATION: Mutex<()> = Mutex::new(());
+static OPERATION: RwLock<()> = RwLock::new(());
 
 pub fn manage(root: &Path, operation: &str, params: Value) -> Result<Value, String> {
-    let _guard = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(operation, "sessions_list" | "session_messages" | "skills_discover" | "skill_library_list" | "agent_sources") {
+        let _read = OPERATION.read().unwrap_or_else(|e| e.into_inner());
+        return run(root, operation, params);
+    }
+    let _write = OPERATION.write().unwrap_or_else(|e| e.into_inner());
+    run(root, operation, params)
+}
+
+fn run(root: &Path, operation: &str, params: Value) -> Result<Value, String> {
     let home = super::science_shared::home()?;
     let (data, _) = super::science_shared::local_settings(&home)?;
     let python = super::proc::find_exe("python3").ok_or("本地管理需要 Python 3。")?;

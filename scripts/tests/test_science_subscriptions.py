@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -123,6 +124,200 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.public()['ready_accounts'], 0)
         with self.assertRaises(SubscriptionError):
             self.store.route(a)
+
+    def test_legacy_and_endpoint_cooldowns_are_independent(self):
+        a = self.store.add(account('A'))
+        b = self.store.add(account('B'))
+        with self.store.locked():
+            state = self.store.read()
+            state['accounts'][a]['cooldown_until'] = 200
+            state['accounts'][a]['last_status'] = 429
+            self.store.write(state)
+        revision = state['revision']
+        with patch('subscription_store.time.time', return_value=100):
+            self.store.note(b, revision, 429, 60, route='/v1/models')
+            # An overlapping, shorter response cannot reduce the official deadline.
+            self.store.note(b, revision, 429, 20, route='/v1/models')
+            self.store.note(b, revision, 200, route='/v1/messages/count_tokens')
+            public = self.store.public()
+        state = self.store.snapshot()
+        self.assertEqual(self.store.candidate_ids(state, now=100), [b])
+        self.assertEqual(self.store.candidate_ids(state, now=159, route='/v1/models'), [a])
+        self.assertEqual(self.store.candidate_ids(state, now=160, route='/v1/models'), [a, b])
+        self.assertEqual(self.store.candidate_ids(state, now=100, route='/v1/messages/count_tokens'), [a, b])
+        self.assertEqual(state['selected'], a)
+        self.assertEqual(public['next_account_id'], b)
+        self.assertEqual([row['last_status'] for row in public['accounts']], [429, None])
+
+    def test_auth_cooldowns_apply_to_every_endpoint(self):
+        a = self.store.add(account('A'))
+        b = self.store.add({**account('B'), 'native_owned': True})
+        with self.store.locked():
+            state = self.store.read()
+            state.update(native_mode=True, hot_mode=True)
+            self.store.write(state)
+        with patch('subscription_store.time.time', return_value=100):
+            self.store.note(a, state['revision'], 503, 60, route=None)
+            self.store.note(b, state['revision'], 401, 120, route='/v1/models')
+            public = self.store.public()
+        state = self.store.snapshot()
+        for route in ('/v1/messages', '/v1/models', '/v1/messages/count_tokens'):
+            with self.subTest(route=route):
+                self.assertEqual(self.store.candidate_ids(state, now=100, route=route), [])
+                self.assertEqual(self.store.candidate_ids(state, now=160, route=route), [a])
+                self.assertEqual(self.store.candidate_ids(state, now=220, route=route), [a, b])
+        self.assertEqual([row['cooldown_until'] for row in public['accounts']], [160, 220])
+        self.assertEqual(public['ready_accounts'], 2)
+
+    def seed_legacy(self):
+        ident = self.store.add(account('legacy'))
+        with self.store.locked():
+            state = self.store.read()
+            state['accounts'][ident].update(last_status=429, cooldown_until=10000)
+            self.store.write(state)
+        self.write_usage(ident)
+        return ident, state['revision']
+
+    def write_usage(self, ident, **overrides):
+        usage = {'status': 'ok', 'fetched_at': 1000, 'windows': [
+            {'key': key, 'remaining_percent': 100, 'resets_at': 10000} for key in ('five_hour', 'seven_day')]}
+        usage.update(overrides)
+        private_write(self.store.root / 'usage.json', json.dumps({ident: usage}).encode())
+        return usage
+
+    def test_parallel_legacy_claim_and_new_inference_limit(self):
+        ident, revision = self.seed_legacy()
+        def claim(_):
+            return Store(self.store.root).claim_legacy_candidate('claude-sonnet-4-5', revision)
+        with patch('subscription_store.time.time', return_value=1000):
+            self.assertTrue(self.store.public()['has_legacy_candidates'])
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = [result for result in pool.map(claim, range(8)) if result]
+            self.assertEqual(len(results), 1)
+            claimed_id, token = results[0]
+            self.assertEqual(claimed_id, ident)
+            self.assertFalse(self.store.public()['has_legacy_candidates'])
+            # Fresh inference evidence precedes the older probe's delayed success.
+            self.store.note(ident, revision, 429, 120)
+            self.store.note(ident, revision, 200, probe=token)
+            self.store.note(ident, revision, 429, 10)
+            self.store.defer_legacy_probe(ident, token)
+            self.assertIsNone(claim(None))
+            self.assertFalse(self.store.public()['has_legacy_candidates'])
+            saved = self.store.snapshot()['accounts'][ident]
+            self.assertEqual((saved['last_status'], saved['cooldown_until']), (429, 1120))
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot(), now=1120), [ident])
+
+    def test_legacy_quota_validation_and_model_specific_limits(self):
+        ident, revision = self.seed_legacy()
+        windows = self.write_usage(ident)['windows']
+        claim = self.store.claim_legacy_candidate
+        with patch('subscription_store.time.time', return_value=1000):
+            for field in ({'status': 'network_error'}, {'fetched_at': 99}, {'fetched_at': 1001},
+                          {'windows': windows[:1]}, {'windows': windows + [windows[0]]},
+                          {'windows': [windows[0], {**windows[1], 'remaining_percent': 0}]},
+                          {'windows': [windows[0], {**windows[1], 'resets_at': 999}]},
+                          {'windows': [windows[0], {**windows[1], 'remaining_percent': float('nan')}]},
+                          {'windows': [windows[0], {**windows[1], 'remaining_percent': True}]}):
+                with self.subTest(field=field):
+                    self.write_usage(ident, **field)
+                    self.assertIsNone(claim('claude-sonnet-4-5', revision))
+            scoped = {'key': 'seven_day_sonnet', 'resets_at': 10000, 'remaining_percent': 0}
+            self.write_usage(ident, windows=[*windows, scoped])
+            for model in ('claude-3-5-sonnet-20241022', 'claude-sonnet-4-6[1m]', 'other', {}, None):
+                self.assertIsNone(claim(model, revision))
+            self.assertIsNone(claim('claude-opus-4-6', revision + 1))
+            self.assertIsNone(claim('claude-opus-4-6', revision, exclude=[ident]))
+            picked, token = claim('claude-opus-4-6', revision)
+            self.assertEqual(picked, ident)
+            self.store.note(ident, revision, 429, 90, route='/v1/models')
+            self.store.note(ident, revision, 200, probe=token)
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot()), [ident])
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot(), route='/v1/models'), [])
+
+    def test_legacy_candidates_obey_account_mode_selection_and_credentials(self):
+        primary, _ = self.seed_legacy()
+        second = self.store.add(account('second'))
+        state = self.store.snapshot()
+        state['accounts'][second].update(last_status=429, cooldown_until=9000)
+        state.update(preferred=second, selected=primary)
+        candidates = lambda: self.store.legacy_candidate_ids(state, now=1000)
+        self.assertEqual(candidates(), [second, primary])
+        self.assertEqual(self.store.legacy_candidate_ids(state, exclude=[second], now=1000), [primary])
+        state['mode'] = 'manual'
+        self.assertEqual(candidates(), [primary])
+        state['mode'] = 'auto'
+        saved = state['accounts'][second].copy()
+        for changes in ({'enabled': False}, {'lapsed': True}, {'native_owned': True},
+                        {'expires_at': 1, 'refresh_token': None}, {'credential_cooldown_until': 1001}):
+            with self.subTest(changes=changes):
+                state['accounts'][second] = {**saved, **changes}
+                self.assertEqual(candidates(), [primary])
+        state['accounts'][second] = {**saved, 'native_owned': True}
+        state['native_mode'] = True
+        self.assertEqual(candidates(), [])
+        state['hot_mode'] = True
+        self.assertEqual(candidates(), [second, primary])
+
+    def test_definite_request_failure_needs_new_quota_and_backoff(self):
+        ident, revision = self.seed_legacy()
+        claim = lambda: self.store.claim_legacy_candidate('claude-haiku-4-5', revision)
+        with patch('subscription_store.time.time', return_value=1000):
+            _, token = claim()
+            self.store.note(ident, revision, 400, probe=token)
+        with patch('subscription_store.time.time', return_value=1059):
+            self.assertIsNone(claim())
+        with patch('subscription_store.time.time', return_value=1060):
+            self.assertIsNone(claim())
+            self.write_usage(ident, fetched_at=1050)
+            _, next_token = claim()
+            self.store.note(ident, revision, 200, probe=token)
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot()), [])
+            self.store.note(ident, revision, 200, probe=next_token)
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot()), [ident])
+
+    def test_deferred_and_interrupted_probes_recover_with_new_evidence(self):
+        ident, revision = self.seed_legacy()
+        claim = lambda: self.store.claim_legacy_candidate('claude-opus-4-6', revision)
+        with patch('subscription_store.time.time', return_value=1000):
+            _, first = claim()
+            self.store.defer_legacy_probe(ident, first)
+        with patch('subscription_store.time.time', return_value=1899):
+            self.write_usage(ident, fetched_at=1899)
+            self.assertIsNone(claim())
+        with patch('subscription_store.time.time', return_value=1900):
+            _, second = claim()
+            self.store.defer_interrupted_probes()
+            self.store.note(ident, revision, 200, probe=second)
+            self.assertIsNone(claim())
+        with patch('subscription_store.time.time', return_value=2800):
+            self.write_usage(ident, fetched_at=2800)
+            _, third = claim()
+            self.store.defer_legacy_probe(ident, third, terminal=True)
+            self.store.defer_legacy_probe(ident, third)
+            self.store.defer_interrupted_probes()
+        with patch('subscription_store.time.time', return_value=6000):
+            self.write_usage(ident, fetched_at=6000)
+            self.assertIsNone(claim())
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot(), now=10000), [ident])
+
+    def test_transient_credential_error_preserves_legacy_recovery(self):
+        ident, revision = self.seed_legacy()
+        claim = lambda: self.store.claim_legacy_candidate('claude-opus-4-6', revision)
+        with patch('subscription_store.time.time', return_value=1000):
+            _, first = claim()
+            self.store.note(ident, revision, 503, 60, route=None, probe=first)
+            self.store.defer_legacy_probe(ident, first)
+            self.assertIsNone(claim())
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot(), route='/v1/models'), [])
+        with patch('subscription_store.time.time', return_value=1060):
+            _, second = claim()
+            self.store.note(ident, revision, 200, probe=first)
+            self.assertEqual(self.store.candidate_ids(self.store.snapshot()), [])
+            self.store.note(ident, revision, 401, 10, route=None, probe=second)
+        with patch('subscription_store.time.time', return_value=1070):
+            self.assertIsNone(claim())
+            self.assertTrue(self.store.public()['accounts'][0]['lapsed'])
 
 
 class ManagerTests(unittest.TestCase):
@@ -290,8 +485,8 @@ class GatewayLifecycleTests(unittest.TestCase):
                 second = manager.health()['pid']
                 pids.add(second)
                 self.assertNotEqual(first, second)
-                from subscription_gateway import USER_AGENT
-                self.assertEqual(manager.health()['version'], USER_AGENT.split('/')[-1])
+                from subscription_gateway import GATEWAY_VERSION
+                self.assertEqual(manager.health()['version'], GATEWAY_VERSION)
             finally:
                 for pid in pids:
                     try:

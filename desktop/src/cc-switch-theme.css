@@ -1,0 +1,110 @@
+/* CC Switch v4.0.46, src/index.css and tailwind.config.cjs. MIT, Jason Young.
+   The desktop shell uses the compact density. See docs/THIRD_PARTY.md. */
+:root {
+  --bg-app: #ffffff;
+  --bg-sidebar: #f5f5f7;
+  --bg-subtle: #efeff2;
+  --bg-selected: #e4e4ea;
+  --bg-card: #ffffff;
+  --border-strong: #cfcfd6;
+  --text-1: #18181b;
+  --text-2: #52525b;
+  --text-3: #65656e;
+  --action-bg: #f97316;
+  --action-fg: #ffffff;
+  --action-hover: #ea620a;
+  --action-text: #c2410c;
+  --action-soft: #fff1e6;
+  --inverse-bg: #18181b;
+  --inverse-fg: #ffffff;
+  --inverse-hover: #2e2e33;
+  --overlay: rgba(9, 9, 11, 0.36);
+  --control-off: #888890;
+  --direct-fill: #0a84ff;
+  --direct-text: #0063c7;
+  --direct-soft: #eaf3ff;
+  --direct-border: var(--direct-fill);
+  --route-fill: #0d9488;
+  --route-text: #06726b;
+  --route-soft: #e7f6f4;
+  --route-border: var(--route-fill);
+  --success-text: #007634;
+  --success-soft: #e8f7ee;
+  --warning-text: #a64a00;
+  --warning-soft: #fef3c7;
+  --danger-text: #b91c1c;
+  --danger-soft: #fee2e2;
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.08), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --shadow-lg: 0 20px 40px rgba(16, 24, 40, 0.16), 0 4px 12px rgba(16, 24, 40, 0.08);
+  --border-ui: hsl(240 10.2% 90.4%);
+}
+
+:root[data-theme="dark"] {
+  --bg-app: #1c1c1e;
+  --bg-sidebar: #161618;
+  --bg-subtle: #26262a;
+  --bg-selected: #313136;
+  --bg-card: #2e2e33;
+  --border-strong: #4a4a52;
+  --text-1: #e4e4e7;
+  --text-2: #ababb3;
+  --text-3: #9a9aa2;
+  --action-bg: #ea580c;
+  --action-fg: #ffffff;
+  --action-hover: #f06d1f;
+  --action-text: #fb923c;
+  --action-soft: rgba(249, 115, 21, 0.12);
+  --inverse-bg: #f4f4f5;
+  --inverse-fg: #18181b;
+  --inverse-hover: #e4e4e7;
+  --overlay: rgba(0, 0, 0, 0.55);
+  --control-off: #6f6f77;
+  --direct-fill: #4a8fd9;
+  --direct-text: #8fb8e6;
+  --direct-soft: rgba(74, 143, 217, 0.12);
+  --direct-border: color-mix(in srgb, var(--direct-fill) 50%, transparent);
+  --route-fill: #2a9d8f;
+  --route-text: #7cc4ba;
+  --route-soft: rgba(42, 157, 143, 0.12);
+  --route-border: color-mix(in srgb, var(--route-fill) 50%, transparent);
+  --success-text: #4ade80;
+  --success-soft: #0f2b1a;
+  --warning-text: #fcd34d;
+  --warning-soft: #33260a;
+  --danger-text: #fca5a5;
+  --danger-soft: #3a1414;
+  --shadow-sm: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.4);
+  --border-ui: hsl(240 5.3% 25.7%);
+}
+
+:root {
+  --fs-badge: 11px;
+  --lh-badge: 16px;
+  --fs-caption: 12px;
+  --lh-caption: 18px;
+  --fs-body: 13px;
+  --lh-body: 20px;
+  --fs-strong: 14px;
+  --lh-strong: 20px;
+  --fs-section: 15px;
+  --lh-section: 22px;
+  --fs-title: 16px;
+  --lh-title: 24px;
+  --fs-page: 18px;
+  --lh-page: 26px;
+  --fs-xs: 12px;
+  --lh-xs: 16px;
+
+  --h-control: 32px;
+  --h-control-sm: 28px;
+  --h-nav-row: 28px;
+  --h-card: 58px;
+  --card-py: 10px;
+  --w-sidebar-rail-item: 36px;
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --radius-dialog: 14px;
+}

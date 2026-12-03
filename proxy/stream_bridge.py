@@ -3,6 +3,28 @@ import json
 import uuid
 
 
+class AnthropicStreamValidator:
+    def __init__(self):
+        self.buffer = b""
+        self.complete = False
+
+    def feed(self, chunk):
+        self.buffer += chunk
+        if len(self.buffer) > 2 * 1024 * 1024:
+            raise ValueError("Upstream SSE event exceeds 2 MB")
+        while b"\n\n" in self.buffer or b"\r\n\r\n" in self.buffer:
+            separator = b"\r\n\r\n" if b"\r\n\r\n" in self.buffer else b"\n\n"
+            event, self.buffer = self.buffer.split(separator, 1)
+            data = b"\n".join(line[5:].strip() for line in event.splitlines() if line.startswith(b"data:"))
+            if not data:
+                continue
+            obj = json.loads(data)
+            if obj.get("type") == "message_stop":
+                self.complete = True
+            elif obj.get("type") == "error":
+                raise ValueError("Upstream Anthropic stream returned an error")
+
+
 def events(response):
     data = []
     size = 0

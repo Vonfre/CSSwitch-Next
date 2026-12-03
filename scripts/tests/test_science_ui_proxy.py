@@ -296,6 +296,8 @@ class ProxyTests(unittest.TestCase):
         with self.request('/__csswitch/files/config') as response:
             config = json.load(response)
         self.assertTrue(config['enabled'])
+        self.assertIn('docx', config['openExtensions'])
+        self.assertNotIn('app', config['openExtensions'])
         self.file_headers = {'Origin': self.base, 'Content-Type': 'application/json', 'X-CSSwitch-Files': config['token'], 'Cookie': 'operon_auth=fixture'}
         self.file_payload = json.dumps({'artifactId': 'art_1', 'versionId': 'v1', 'action': 'reveal'}).encode()
 
@@ -333,6 +335,60 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
         self.assertEqual(self.native.artifact_requests, [('/api/artifacts/art_1/metadata', 'operon_auth=fixture', None),
             ('/api/artifacts/art_1/metadata', None, 'Bearer fixture')])
+
+    def test_official_page_opens_authenticated_artifacts_and_keeps_native_routes(self):
+        self.proxy.mode = 'official'
+        self.base = f'http://localhost:{self.proxy.server_port}'
+        self.local_skill_catalog()
+        self.enable_files()
+        # Selecting the third-party tab while the official page is open cannot change its identity.
+        self.proxy.config.write_text(json.dumps({'mode': 'proxy', 'science_local_files': True}))
+        with self.request('/') as page:
+            html = page.read()
+        self.assertIn(b'/__csswitch/files.js', html)
+        self.assertNotIn(b'/__csswitch/zh.js', html)
+        self.assertNotIn(b'model-compat', html)
+        self.assertNotIn(b'status', html)
+        with self.request('/api/models') as proxied, self.opener.open(self.native.base + '/api/models') as direct:
+            self.assertEqual(proxied.read(), direct.read())
+        with self.request('/api/skills/catalog', headers={'Cookie': 'operon_auth=fixture'}) as response:
+            self.assertEqual(json.load(response), self.native.skill_responses['/api/skills/catalog'])
+        self.assertEqual(len(self.native.skill_requests), 1)
+        with self.assertRaises(urllib.error.HTTPError) as wrong_host:
+            self.opener.open(self.base.replace('localhost', '127.0.0.1') + '/__csswitch/files/config')
+        self.assertEqual(wrong_host.exception.code, 403)
+        import science_local_files as files
+        with patch.object(files.sys, 'platform', 'darwin'), patch.object(files.subprocess, 'run') as launch:
+            with self.request('/__csswitch/files/action', data=self.file_payload, headers=self.file_headers) as response:
+                self.assertEqual(response.status, 200)
+            self.assertEqual(launch.call_args.args[0], ['/usr/bin/open', '-R', str(self.document.resolve())])
+
+    def test_official_page_never_uses_translation_including_on_reused_entries(self):
+        self.proxy.mode = 'official'
+        self.base = f'http://localhost:{self.proxy.server_port}'
+        with patch.object(ui.Handler, 'translator', side_effect=AssertionError('official translation accessed')):
+            for mode in ('official', 'proxy'):
+                # The official entry keeps its identity when disk preferences change.
+                self.proxy.config.write_text(json.dumps({'mode': mode, 'science_zh': True, 'science_zh_online': True,
+                                                         'science_zh_engine': 'api', 'science_local_files': True}))
+                with self.subTest(mode=mode):
+                    with self.request('/') as response:
+                        html = response.read()
+                    self.assertNotIn(b'zh.js', html)
+                    self.assertIn(b'/__csswitch/files.js', html)
+                    with self.request('/__csswitch/config') as response:
+                        self.assertEqual(json.load(response), {'enabled': False, 'online': False, 'translationToken': None})
+                    with self.request('/assets/native.js') as proxied, self.opener.open(self.native.base + '/assets/native.js') as direct:
+                        self.assertEqual(proxied.read(), direct.read())
+                        self.assertEqual(proxied.headers.get('Cache-Control'), direct.headers.get('Cache-Control'))
+                    for path in ('/__csswitch/zh.js', '/__csswitch/zh/cache', '/__csswitch/zh/translate'):
+                        body = b'{"texts":["Show archived sessions"]}' if path.endswith('translate') else None
+                        headers = {'Origin': self.base, 'Cookie': 'operon_auth=fixture', 'Content-Type': 'application/json',
+                                   'X-CSSwitch-Translation': self.proxy.translation_token}
+                        with self.assertRaises(urllib.error.HTTPError) as error:
+                            self.request(path, data=body, headers=headers)
+                        self.assertEqual(error.exception.code, 404)
+        self.assertFalse(getattr(self.native, 'artifact_requests', []))
 
     def test_action_rejects_get_raw_path_and_overlapping_operations(self):
         self.enable_files()

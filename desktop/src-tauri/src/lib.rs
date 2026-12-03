@@ -13,6 +13,7 @@ mod science_compat;
 mod mcp;
 mod updater;
 mod workspace;
+mod team_store;
 mod subscriptions;
 mod environment;
 
@@ -35,8 +36,32 @@ async fn subscription_manage(app: tauri::AppHandle, operation: String, params: O
         let _operation = if operation == "usage" || operation == "status" { None } else {
             Some(RUNTIME_OPERATION.lock().unwrap_or_else(|e| e.into_inner()))
         };
-        subscriptions::manage(&root, &operation, params.unwrap_or(json!({})))
+        let mut result = subscriptions::manage(&root, &operation, params.unwrap_or(json!({})))?;
+        if science_ui::subscription_opened_window(&operation, &result)
+            && config::load_from(&config::default_dir()).is_ok_and(|cfg| cfg.mode == "official" && cfg.science_local_files) {
+            // A successful login switch can foreground the native shell. Open the
+            // page with file actions only when the operation itself opened Science.
+            let notice = match science_ui::open_official_page(&app, None, true) {
+                Ok(()) => "已在应用内打开官方 Science，点击生成的文件即可用默认应用打开。",
+                Err(_) => "请点击「打开官方 Science」重新打开应用内窗口。",
+            };
+            let message = result["message"].as_str().unwrap_or_default();
+            result["message"] = json!(format!("{message}{notice}"));
+        }
+        Ok(result)
     }).await.map_err(|_| "订阅管理任务异常。".to_string())?
+}
+
+#[tauri::command]
+async fn team_manage(app: tauri::AppHandle, operation: String, params: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let root = asset_root(&app).ok_or("无法定位团队存储资源。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _runtime = if operation == "archive_import" {
+            Some(RUNTIME_OPERATION.try_lock().map_err(|_| "Science 正在切换或启动，请稍后导入。")?)
+        } else { None };
+        team_store::manage(&app, &root, &operation, params.unwrap_or(json!({})))
+    })
+        .await.map_err(|_| "团队存储任务异常。".to_string())?
 }
 
 #[tauri::command]
@@ -56,6 +81,36 @@ async fn mcp_manage(app: tauri::AppHandle, operation: String, params: Option<ser
         .await.map_err(|_| "MCP 管理任务异常。".to_string())?
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SshApprovalHosts {
+    Batch(Vec<String>),
+    Single(String),
+}
+
+#[derive(Deserialize)]
+struct SshApprovalChange {
+    #[serde(alias = "host")]
+    hosts: SshApprovalHosts,
+    enabled: bool,
+    instance: String,
+}
+
+#[tauri::command]
+async fn science_ssh_approvals(app: tauri::AppHandle, change: Option<SshApprovalChange>) -> Result<serde_json::Value, String> {
+    let root = asset_root(&app).ok_or("无法定位 Science 管理资源。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = RUNTIME_OPERATION.try_lock().map_err(|_| "Science 正在切换或启动，请稍后重试。")?;
+        mcp::ssh_approvals(&root, change.map(|c| {
+            let hosts = match c.hosts {
+                SshApprovalHosts::Batch(hosts) => hosts,
+                SshApprovalHosts::Single(host) => vec![host],
+            };
+            (hosts, c.enabled, c.instance)
+        }))
+    }).await.map_err(|_| "SSH 审批管理任务异常。".to_string())?
+}
+
 fn science_bin() -> PathBuf {
     platform::science_binary()
 }
@@ -65,6 +120,8 @@ struct AppState {
     science_ui: Option<Child>,
     science_ui_port: u16,
     science_ui_upstream: u16,
+    science_ui_mode: Option<science_ui::PageMode>,
+    official_window: Option<science_ui::OfficialWindow>,
     proxy: Option<Child>,
     proxy_port: u16,
     secret: String,
@@ -313,8 +370,6 @@ fn ensure_proxy(
             .arg(port.to_string())
             .arg("--config")
             .arg(dir.join("config.json"))
-            .arg("--usage-file")
-            .arg(dir.join("usage.jsonl"))
             // key 经环境变量注入，绝不作为命令行参数（避免 ps 泄露）。
             .env(key_env(&provider), &key)
             .env("CSSWITCH_AUTH_TOKEN", &secret)
@@ -356,7 +411,9 @@ fn ensure_proxy(
 fn stop_sandbox_inner(_app: &tauri::AppHandle, st: &mut AppState) -> Result<(), String> {
     science_shared::stop_owned(&science_bin(), &shared_root())?;
     kill_child(&mut st.sandbox);
-    kill_child(&mut st.science_ui);
+    if st.science_ui_mode == Some(science_ui::PageMode::ThirdParty) {
+        kill_child(&mut st.science_ui);
+    }
     st.sandbox_url = None;
     st.sandbox_port = 0;
     Ok(())
@@ -423,42 +480,71 @@ fn set_mode_inner(
             kill_child(&mut st.proxy);
             st.secret.clear();
         }
+    } else {
+        science_ui::close_official_window(&app)?;
     }
     // 拆链已成功（或切回 proxy 无需拆）→ 落盘。
-    config::update(&dir, {
-        let mode = mode.clone();
-        move |c| c.mode = mode
-    })
-    .map_err(|e| e.to_string())?;
+    let mut changed = false;
+    config::update(&dir, |c| {
+        changed = c.mode != mode;
+        c.mode.clone_from(&mode);
+    }).map_err(|e| e.to_string())?;
+    if changed { environment::mode_changed(); }
+    let target = if mode == "official" { science_ui::PageMode::Official } else { science_ui::PageMode::ThirdParty };
+    let mut st = lock(&state);
+    if st.science_ui_mode != Some(target) {
+        kill_child(&mut st.science_ui);
+        st.science_ui_mode = None;
+    }
     Ok(())
 }
 
 /// Honor explicitly enabled subscription routing when reopening Science.
 #[tauri::command]
-async fn open_official(app: tauri::AppHandle) -> Result<(), String> {
+async fn open_official(app: tauri::AppHandle) -> Result<String, String> {
     let root = asset_root(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = RUNTIME_OPERATION.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = root {
-            if let Ok(status) = subscriptions::manage(&root, "status", json!({})) {
-                if status.get("hot_mode").and_then(|v| v.as_bool()) == Some(true) {
-                    subscriptions::manage(&root, "hot_enable", json!({}))?;
-                    return Ok(());
-                }
-            }
+        let cfg = config::load_from(&config::default_dir()).map_err(|_| "无法读取 Science 设置。")?;
+        if cfg.mode != "official" {
+            return Err("请先切换到官方账号模式。".into());
         }
-        open_official_direct()
+        // A running official daemon may own active research even when its saved
+        // subscription gateway is disconnected. Opening its window must reuse it.
+        let instance = match science_ui::running_official_instance() {
+            Err(_) if !cfg.science_local_files => None,
+            result => result?,
+        };
+        let subscription_status = if instance.is_none() {
+            root.as_deref().and_then(|root| subscriptions::manage(root, "status", json!({})).ok())
+        } else { None };
+        let start_hot = subscription_status.as_ref().is_some_and(|status| status["hot_mode"].as_bool() == Some(true)
+                && status["science"]["running"].as_bool() == Some(false));
+        if let Some(root) = root.as_deref().filter(|_| start_hot) {
+            subscriptions::manage(root, "hot_enable", json!({"restart_running": false}))?;
+        }
+        if cfg.science_local_files {
+            science_ui::open_official_page(&app, instance, start_hot)?;
+            return Ok("已在应用内打开官方 Science，点击生成的文件即可用默认应用打开。".into());
+        }
+        if !start_hot { open_official_direct(false)?; }
+        Ok("已打开官方 Claude Science。".into())
     }).await.map_err(|_| "打开 Science 任务异常。".to_string())?
 }
 
-fn open_official_direct() -> Result<(), String> {
+fn open_official_direct(background: bool) -> Result<(), String> {
     #[cfg(windows)] {
-        platform::command(science_bin()).env_remove("ANTHROPIC_BASE_URL").env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").spawn().map_err(|e| format!("打开官方 Science 失败：{e}"))?;
+        let mut cmd = platform::command(science_bin());
+        if background {
+            cmd.args(["serve", "--detached", "--no-browser"]);
+        }
+        cmd.env_remove("ANTHROPIC_BASE_URL").env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").spawn().map_err(|e| format!("打开官方 Science 失败：{e}"))?;
         return Ok(());
     }
     #[cfg(not(windows))] {
     let app_path = "/Applications/Claude Science.app";
     let mut cmd = crate::platform::command("open");
+    if background { cmd.arg("-g"); }
     if Path::new(app_path).is_dir() {
         cmd.arg(app_path);
     } else {
@@ -779,28 +865,6 @@ async fn list_models(app: tauri::AppHandle, query: ModelQuery) -> Result<serde_j
 }
 
 #[tauri::command]
-async fn read_usage() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(read_usage_inner).await.map_err(|e| e.to_string())?
-}
-
-fn read_usage_inner() -> Result<serde_json::Value, String> {
-    let path = config::default_dir().join("usage.jsonl");
-    config::assert_not_symlink(&path).map_err(|e| e.to_string())?;
-    let data = match std::fs::read_to_string(path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"entries": []})),
-        Err(e) => return Err(e.to_string()),
-    };
-    let entries: Vec<serde_json::Value> = data
-        .lines()
-        .rev()
-        .take(2000)
-        .filter_map(|s| serde_json::from_str(s).ok())
-        .collect();
-    Ok(json!({"entries": entries}))
-}
-
-#[tauri::command]
 async fn read_logs() -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(read_logs_inner).await.map_err(|e| e.to_string())?
 }
@@ -816,7 +880,7 @@ fn read_logs_inner() -> Result<serde_json::Value, String> {
         }
         s
     };
-    Ok(json!({"proxy": clean("proxy.log"), "sandbox": clean("sandbox.log")}))
+    Ok(json!({"proxy": clean("proxy.log"), "sandbox": clean("sandbox.log"), "team": clean("team-sftp.log")}))
 }
 
 #[tauri::command]
@@ -890,9 +954,11 @@ fn verify_key(
 }
 
 fn stop_all_inner(app: tauri::AppHandle, state: State<'_, Mutex<AppState>>) -> Result<(), String> {
+    science_ui::close_official_window(&app)?;
     let mut st = lock(&state);
     // 先停沙箱并记录结果；代理无论如何都杀。沙箱没停干净则如实返错，不虚报成功。
     let sandbox_res = stop_sandbox_inner(&app, &mut st);
+    kill_child(&mut st.science_ui);
     kill_child(&mut st.proxy);
     st.secret.clear();
     st.proxy_port = 0;
@@ -973,7 +1039,7 @@ fn launch_inner(
     } else { String::new() };
     progress("page");
     let native_url = sandbox_url(sport);
-    let url = science_ui::entry(&app, &mut lock(&state), sport, &native_url)?;
+    let url = science_ui::entry(&app, &mut lock(&state), sport, &native_url, science_ui::PageMode::ThirdParty)?;
     {
         let mut st = lock(&state);
         st.sandbox_port = sport;
@@ -1111,7 +1177,7 @@ async fn open_url(app: tauri::AppHandle) -> Result<(), String> {
         }
         let native_url = sandbox_url(cfg.sandbox_port);
         let state = app.state::<Mutex<AppState>>();
-        let url = science_ui::entry(&app, &mut lock(&state), cfg.sandbox_port, &native_url)?;
+        let url = science_ui::entry(&app, &mut lock(&state), cfg.sandbox_port, &native_url, science_ui::PageMode::ThirdParty)?;
         open_in_browser(&url)
     }).await.map_err(|_| "打开 Science 页面失败。".to_string())?
 }
@@ -1192,10 +1258,12 @@ pub fn run() {
             environment::environment_open_source,
             subscription_manage,
             workspace_manage,
+            team_manage,
             updater::check_update,
             updater::download_update,
             updater::install_update,
             mcp_manage,
+            science_ssh_approvals,
             science_ui::set_science_features,
             get_config,
             save_connection,
@@ -1206,12 +1274,12 @@ pub fn run() {
             test_connection,
             list_models,
             list_native_models,
-            read_usage,
             read_logs,
             diagnostics,
             set_config,
             set_mode,
             open_official,
+            science_ui::open_official_browser,
             save_provider_key,
             start_proxy,
             verify_key,
@@ -1244,6 +1312,10 @@ pub fn run() {
                         kill_child(&mut st.proxy);
                         kill_child(&mut st.science_ui);
                         st.secret.clear();
+                        // The Science window shares the app's lifecycle with the
+                        // main window and needs the loopback entry we just stopped.
+                        drop(st);
+                        handle.exit(0);
                     }
                 });
             }

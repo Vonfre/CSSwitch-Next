@@ -21,13 +21,15 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--settings', action='store_true', help='Inspect every native settings module')
 parser.add_argument('--models', action='store_true', help='Inspect model routing against an isolated local gateway')
 parser.add_argument('--files', action='store_true', help='Verify local-file menu identities against isolated native Science')
+parser.add_argument('--official', action='store_true', help='Use the official-account page entry for the isolated native daemon')
+parser.add_argument('--binary', type=Path, help='Use a specific installed Science CLI for this isolated fixture')
 parser.add_argument('--translation', action='store_true', help='Verify online translation with native Science and Edge, without model requests')
 parser.add_argument('--audit-output', type=Path, help='Save a public UI translation report outside the cleaned fixture')
 parser.add_argument('--collect', action='store_true', help='Collect native settings text before asserting translations')
 parser.add_argument('--keep-fixture', action='store_true', help='Keep the isolated test data for debugging after stopping Science')
 options = parser.parse_args()
 candidate = Path.home() / '.claude-science/bin/claude-science'
-binary = candidate if candidate.is_file() else Path('/Applications/Claude Science.app/Contents/Resources/bin/claude-science')
+binary = options.binary or (candidate if candidate.is_file() else Path('/Applications/Claude Science.app/Contents/Resources/bin/claude-science'))
 if not binary.is_file() or not shutil.which('node'):
  raise SystemExit('Install Claude Science and Node before running the optional probe')
 (repo / '.sandbox').mkdir(exist_ok=True)
@@ -82,7 +84,7 @@ try:
  ui_config = root/'ui-config.json'; ui_config.write_text(gateway_config.read_text() if options.models else json.dumps({'science_zh': True, 'science_local_files': options.files, 'science_zh_online':options.translation, 'science_zh_engine':'edge'}))
  ui_config.chmod(0o600)
  ready=root/'ui-ready.json'
- ui_proc=subprocess.Popen([sys.executable,str(repo/'scripts/science-ui-proxy.py'),'--upstream-port',str(port),'--config',str(ui_config),'--ready',str(ready)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ ui_proc=subprocess.Popen([sys.executable,str(repo/'scripts/science-ui-proxy.py'),'--mode','official' if options.official else 'proxy','--upstream-port',str(port),'--config',str(ui_config),'--ready',str(ready)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  try:
   for _ in range(50):
    if ready.exists(): break
@@ -92,7 +94,8 @@ try:
   link=next(line for line in fresh.stdout.splitlines() if line.startswith('http://'))
   u=urllib.parse.urlsplit(link)
   from science_models import read_catalog
-  (root/'browser-input.json').write_text(json.dumps({'url':urllib.parse.urlunsplit(('http','127.0.0.1:'+str(ui_port),u.path,u.query,'')),'config':str(ui_config),'root':str(root), 'gateway_config':str(root/'gateway.json'), 'expected_models':read_catalog(binary)}))
+  ui_host = 'localhost' if options.official else '127.0.0.1'
+  (root/'browser-input.json').write_text(json.dumps({'url':urllib.parse.urlunsplit(('http',ui_host+':'+str(ui_port),u.path,u.query,'')),'config':str(ui_config),'root':str(root), 'mode':'official' if options.official else 'proxy', 'gateway_config':str(root/'gateway.json'), 'expected_models':read_catalog(binary)}))
   script = 'native-science-translation.mjs' if options.translation else 'native-science-files.mjs' if options.files else 'native-science-models.mjs' if options.models else 'native-science-settings.mjs' if options.settings else 'native-science-ui.mjs'
   browser_args = [shutil.which('node'), str(repo/'desktop/tests'/script), str(root/'browser-input.json')]
   if options.collect: browser_args.append('--collect')

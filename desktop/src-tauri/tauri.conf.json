@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CSSwitch Next",
-  "version": "0.9.1",
+  "version": "0.9.6",
   "identifier": "com.csswitch.next",
   "build": {
     "frontendDist": "../src",
@@ -41,8 +41,18 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../proxy": "proxy",
-      "../../scripts": "scripts",
+      "../../proxy/*.py": "proxy",
+      "../../scripts/science-*.py": "scripts",
+      "../../scripts/science_*.py": "scripts",
+      "../../scripts/science-*.js": "scripts",
+      "../../scripts/subscription_*.py": "scripts",
+      "../../scripts/*.sh": "scripts",
+      "../../scripts/agent-skills.py": "scripts/agent-skills.py",
+      "../../scripts/csswitch_platform.py": "scripts/csswitch_platform.py",
+      "../../scripts/doctor.py": "scripts/doctor.py",
+      "../../scripts/environment_monitor.py": "scripts/environment_monitor.py",
+      "../../scripts/make-virtual-oauth.mjs": "scripts/make-virtual-oauth.mjs",
+      "../../scripts/translatejs_edge.py": "scripts/translatejs_edge.py",
       "../../LICENSE": "LICENSE",
       "../../LICENSE-MIT": "LICENSE-MIT",
       "../../NOTICE": "NOTICE",

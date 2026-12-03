@@ -125,6 +125,12 @@ body[data-view="subscriptions"] #pageTitle svg { width:22px; height:22px; stroke
 .subscription-routing-state,.subscription-routing time { color:var(--muted); font-size:11px; }
 .subscription-routing-state.is-confirmed { color:var(--success); }
 .subscription-routing p { color:var(--muted); font-size:11px; line-height:1.7; margin:10px 0 0; }
+.subscription-reconnect { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px 20px; padding:14px 22px; border-top:1px solid var(--line); }
+.subscription-reconnect > div { flex:1 1 230px; min-width:0; }
+.subscription-reconnect p { margin:0; color:var(--muted); font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.subscription-reconnect p.is-error { margin-top:5px; color:var(--danger); }
+.subscription-reconnect .btn { flex-shrink:0; }
+@media (max-width:760px) { .subscription-reconnect { padding:13px 17px; } }
 @media (max-width:760px) { .subscription-routing { padding:14px 17px; } }
 
 .subscription-quota { margin-top:12px; max-width:550px; }
@@ -214,6 +220,6 @@ body[data-view="subscriptions"] #pageTitle svg { width:22px; height:22px; stroke
   .subscription-compact .subscription-account-actions { grid-column:2/-1; grid-row:3; flex-wrap:wrap; }
 }
 .subscription-login-identity { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
-#subscriptionSyncLogin { margin-top:12px; max-width:100%; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+#subscriptionSyncLogin, #subscriptionHotAuto { margin-top:12px; max-width:100%; white-space:normal; overflow-wrap:anywhere; text-align:left; }
 
 @media (max-width:520px) { .subscription-row-controls { gap:5px; } .subscription-priority-control { flex-direction:column; gap:3px; font-size:10px; } }

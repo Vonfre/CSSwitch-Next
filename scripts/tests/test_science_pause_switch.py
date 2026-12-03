@@ -41,6 +41,7 @@ class PauseSwitchTests(unittest.TestCase):
         self.manager = SimpleNamespace(store=self.store,science='fixture-science',
             science_state=lambda: {'running':self.running,'pid':123,'started_at':'same'},
             owned=Mock(return_value=True),health=Mock(return_value={'active_requests':1}),
+            gateway_needs_update=Mock(return_value=False),
             run=Mock(return_value=SimpleNamespace(stdout='claude-science 0.1.72')),
             route=Mock(),ensure_gateway=Mock(),gateway_request=Mock())
         self.native = Mock(data=self.data, journal=self.home/'switch.json')
@@ -104,13 +105,62 @@ class PauseSwitchTests(unittest.TestCase):
             switch(self.manager,self.ids[1])
         self.native.local_client.assert_not_called();self.manager.route.assert_not_called()
 
-    def test_cooldown_target_is_rejected_before_stopping(self):
+    def test_cooling_target_can_become_preferred_and_is_skipped_until_ready(self):
+        self.processing()
+        self.stop_api()
+        current, target = self.ids
+        before = self.store.snapshot()
+        self.store.note(target, before['revision'], status=429, cooldown=300)
+        cooldown_until = self.store.snapshot()['accounts'][target]['cooldown_until']
+        self.manager.route.side_effect = self.store.route
+
+        result = switch(self.manager, target)
+
+        self.assertEqual(result['paused_conversations'], 1)
+        self.assertTrue(result['resume_required'])
+        self.assertEqual(self.statuses()[self.frame], 'cancelled')
+        self.assertIn('冷却期间将使用可用的备用账号', result['message'])
+        state = self.store.snapshot()
+        self.assertEqual(state['mode'], 'auto')
+        self.assertEqual(state['preferred'], target)
+        self.assertEqual(state['accounts'][target]['cooldown_until'], cooldown_until)
+        self.assertEqual(self.store.candidate_ids(state, now=cooldown_until - 1), [current])
+        self.assertEqual(self.store.candidate_ids(state, now=cooldown_until), [target, current])
+
+    def test_cooling_current_account_can_pause_and_switch_to_ready_target(self):
+        self.processing()
+        self.stop_api()
+        current, target = self.ids
+        self.store.note(current, self.store.snapshot()['revision'], status=429, cooldown=300)
+        self.manager.route.side_effect = self.store.route
+
+        result = switch(self.manager, target)
+
+        self.assertEqual(result['paused_conversations'], 1)
+        self.assertEqual(self.store.public()['next_account_id'], target)
+
+    def test_when_all_accounts_are_cooling_the_saved_handoff_asks_to_wait(self):
+        revision = self.store.snapshot()['revision']
+        for ident in self.ids:
+            self.store.note(ident, revision, status=429, cooldown=300)
+        self.manager.route.side_effect = self.store.route
+
+        result = switch(self.manager, self.ids[1])
+
+        self.assertEqual(self.store.public()['preferred_id'], self.ids[1])
+        self.assertIsNone(self.store.public()['next_account_id'])
+        self.assertIn('当前没有可用的备用账号', result['message'])
+
+    def test_expired_target_is_rejected_before_stopping(self):
         self.processing()
         with self.store.locked():
-            state=self.store.read();state['accounts'][self.ids[1]]['cooldown_until']=time.time()+300;self.store.write(state)
-        with self.assertRaisesRegex(SubscriptionError,'额度冷却'):
-            switch(self.manager,self.ids[1])
-        self.native.local_client.assert_not_called();self.manager.route.assert_not_called()
+            state = self.store.read()
+            state['accounts'][self.ids[1]]['expires_at'] = 0
+            self.store.write(state)
+        with self.assertRaisesRegex(SubscriptionError, '未暂停会话'):
+            switch(self.manager, self.ids[1])
+        self.native.local_client.assert_not_called()
+        self.manager.route.assert_not_called()
 
     def test_unknown_version_and_pending_transaction_do_not_stop(self):
         self.manager.run.return_value.stdout='claude-science 0.1.73'
@@ -161,6 +211,61 @@ class PauseSwitchTests(unittest.TestCase):
         self.assertTrue(result['same_process'])
         self.manager.ensure_gateway.assert_not_called()
         self.native.close_gui.assert_not_called()
+
+    def test_missing_gateway_recovers_without_touching_running_science(self):
+        self.manager.health.side_effect = [None, {'active_requests': 0}]
+        self.assertTrue(configure(self.manager, restart_running=False)['same_process'])
+        self.manager.ensure_gateway.assert_called_once_with(allow_native=True)
+        self.native.close_gui.assert_not_called()
+        self.native.launch.assert_not_called()
+
+    def test_explicit_reconnection_updates_the_gateway_without_restarting_science(self):
+        self.manager.gateway_needs_update.return_value = True
+        self.assertTrue(configure(self.manager, restart_running=False)['same_process'])
+        self.manager.ensure_gateway.assert_called_once_with(allow_native=True)
+        self.native.close_gui.assert_not_called()
+
+    def test_single_saved_account_can_restore_an_existing_route(self):
+        with self.store.locked():
+            state = self.store.read()
+            state['accounts'].pop(self.ids[1])
+            self.store.write(state)
+        self.running = False
+        self.manager.health.return_value = {'active_requests': 0}
+        self.manager.owned.side_effect = [False, True]
+        self.native.launch.return_value = {'running': True, 'pid': 456}
+        configure(self.manager, restart_running=False)
+        self.native.launch.assert_called_once_with(hot=True)
+        self.assertTrue(self.store.snapshot()['hot_mode'])
+
+    def test_unexpected_running_science_requires_explicit_restart(self):
+        self.manager.owned.return_value = False
+        with self.assertRaisesRegex(SubscriptionError, '需要重启一次'):
+            configure(self.manager, restart_running=False)
+        self.native.close_gui.assert_not_called()
+        self.manager.ensure_gateway.assert_not_called()
+
+    def test_direct_science_busy_even_when_gateway_is_idle(self):
+        self.manager.owned.return_value = False
+        self.manager.health.return_value = {'active_requests': 0}
+        self.native.ensure_login_switch_idle.side_effect = SubscriptionError('Science 仍有任务运行')
+        with self.assertRaisesRegex(SubscriptionError, '仍有任务运行'):
+            configure(self.manager)
+        self.native.close_gui.assert_not_called()
+        self.manager.run.assert_not_called()
+
+    def test_failed_reconnect_restores_actual_direct_route_and_reports_cause(self):
+        self.manager.owned.return_value = False
+        self.manager.health.return_value = {'active_requests': 0}
+        self.manager.ensure_gateway.side_effect = SubscriptionError('订阅网关端口被占用。')
+        def run(_exe, args, **kwargs):
+            if args == ['stop']: self.running = False
+        self.manager.run.side_effect = run
+        with self.assertRaisesRegex(SubscriptionError, '端口被占用'):
+            configure(self.manager)
+        self.native.launch.assert_called_once_with(hot=False)
+        self.assertTrue(self.store.snapshot()['hot_mode'])
+        self.assertFalse((self.store.root / 'science.json').exists())
 
     def test_explicit_reconnect_stops_science_before_orphan_gateway(self):
         self.manager.owned.return_value=False

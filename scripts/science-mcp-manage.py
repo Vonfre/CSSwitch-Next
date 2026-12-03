@@ -38,6 +38,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise BridgeError('Science 返回了意外重定向，未发送认证信息。')
 
 
+def ssh_host_key(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'ssh:[A-Za-z0-9_][A-Za-z0-9_.:-]{0,252}', value))
+
+
 def public_connector(value):
     # Deliberately never return command, args, env, headers, tokens or OAuth state.
     keys = ('id', 'name', 'displayName', 'source', 'description', 'authState',
@@ -108,7 +112,84 @@ class Bridge:
             raise BridgeError('Science 连接器列表格式不兼容。')
         return data
 
+    def ssh_approval_state(self):
+        providers = self.request('/api/compute/providers?include_off=1')
+        if not isinstance(providers, list):
+            raise BridgeError('Science SSH 主机列表格式不兼容。')
+        hosts = {
+            p['name']: {'key': p['name'], 'active': p.get('checked') is True}
+            for p in providers
+            if p.get('family') == 'ssh' and ssh_host_key(p.get('name'))
+        }
+        policy = self.request('/api/org-policy')
+        allowed = (policy.get('caps', {}).get('operon_ssh_hosts', {}).get('allowed') is True
+                   and policy.get('product', {}).get('blocked') is not True)
+        grants = self.request('/api/approvals/grants?kind=remote_exec').get('grants')
+        if not isinstance(grants, list):
+            raise BridgeError('Science SSH 授权列表格式不兼容。')
+        for grant in grants:
+            key = grant.get('key')
+            if (grant.get('kind') != 'remote_exec' or grant.get('scope') != 'always'
+                    or not ssh_host_key(key) or grant.get('storedKey', key) != key):
+                continue
+            host = hosts.setdefault(key, {'key': key, 'active': False})
+            host['automatic' if grant.get('tier') == 'allow' else 'restricted'] = True
+
+        return allowed, hosts
+
+    def ssh_approvals(self, params):
+        allowed, hosts = self.ssh_approval_state()
+        errors = {}
+        if params:
+            keys = params.get('hosts', [params.get('host')])
+            enabled = params.get('enabled')
+            if not isinstance(keys, list) or not keys or not all(ssh_host_key(k) for k in keys) or type(enabled) is not bool:
+                raise BridgeError('请选择有效的 SSH 主机和审批操作。')
+            keys = list(dict.fromkeys(keys))
+            requested = set()
+            for key in keys:
+                host = hosts.get(key)
+                if host is None:
+                    errors[key] = '主机已从 Science 移除。'
+                elif host.get('restricted'):
+                    errors[key] = '已有其他全局审批规则。'
+                elif bool(host.get('automatic')) == enabled:
+                    requested.add(key)
+                elif enabled and (not allowed or not host['active']):
+                    errors[key] = '主机已停用，或组织策略禁止授权。'
+                else:
+                    requested.add(key)
+                    try:
+                        self.set_ssh_approval(key, enabled)
+                    except BridgeError as error:
+                        errors[key] = str(error)
+                    except OSError:
+                        errors[key] = '与 Science 的连接中断。'
+            try:
+                allowed, hosts = self.ssh_approval_state()
+            except (BridgeError, OSError) as error:
+                raise BridgeError('无法确认 SSH 审批结果，请刷新主机列表查看实际状态。') from error
+            # A timed-out write may already have taken effect.
+            for key in requested:
+                if bool(hosts.get(key, {}).get('automatic')) == enabled:
+                    errors.pop(key, None)
+                else:
+                    errors.setdefault(key, 'Science 未确认此项更改。')
+        return {'allowed': allowed, 'hosts': sorted(
+            (host for host in hosts.values() if host['active'] or host.get('automatic')),
+            key=lambda host: host['key'].casefold()),
+            'failures': [{'key': key, 'message': message} for key, message in errors.items()]}
+
+    def set_ssh_approval(self, key, enabled):
+        grant = {'kind': 'remote_exec', 'key': key, 'tier': 'allow'}
+        if enabled:
+            self.request('/api/approvals/grants', grant, 'PUT')
+        else:
+            self.request('/api/approvals/grants', {**grant, 'scope': 'always'}, 'DELETE')
+
     def run(self, operation, params):
+        if operation == 'ssh_approvals':
+            return self.ssh_approvals(params)
         if operation.startswith('skills_'):
             return self.skills(operation, params)
         if operation == 'install':

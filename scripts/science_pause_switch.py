@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 from subscription_platform import WINDOWS
-from subscription_store import SubscriptionError
+from subscription_store import SubscriptionError, authorization_valid
 
 
 def running_roots(native):
@@ -63,10 +63,8 @@ def switch(manager, ident):
     native = NativeSwitcher(manager)
     state = manager.store.snapshot()
     account = state['accounts'].get(ident)
-    if not account or account.get('lapsed') or not account.get('enabled', True):
+    if not account or not account.get('enabled', True) or not authorization_valid(account, time.time()):
         raise SubscriptionError('请选择已授权且可用的账号，未暂停会话。')
-    if account.get('cooldown_until', 0) > time.time():
-        raise SubscriptionError('目标账号仍在额度冷却期，请选择其他账号，未暂停会话。')
     pending = native.json_file(native.journal, {})
     if pending.get('phase') not in (None, 'complete', 'rolled_back'):
         raise SubscriptionError('请先恢复未完成的账号切换，未暂停会话。')
@@ -86,6 +84,18 @@ def switch(manager, ident):
     manager.route(ident, prefer=True)
     after = manager.science_state()
     same_process = same_process and all(before.get(k) == after.get(k) for k in ('pid', 'started_at'))
-    return {'message': '已保留会话状态并切换后续请求使用的账号。请回到原会话点击 Resume 继续；没有自动重发请求。',
+    state = manager.store.snapshot()
+    now = time.time()
+    target = state['accounts'].get(ident, {})
+    if manager.store.cooldown_until(target) > now:
+        routing = '已将目标账号设为优先，冷却结束后优先使用该账号。'
+        if manager.store.candidate_ids(state, now=now):
+            resume = '冷却期间将使用可用的备用账号。请回到原会话点击 Resume 继续。'
+        else:
+            resume = '当前没有可用的备用账号。请等账号可用后回到原会话点击 Resume 继续。'
+    else:
+        routing = '已保留会话状态并切换后续请求使用的账号。'
+        resume = '请回到原会话点击 Resume 继续。'
+    return {'message': routing + resume,
             'same_process': same_process, 'paused_conversations': len(paused),
             'resume_required': True, 'account_id': ident}

@@ -9,6 +9,11 @@ async function fixture(page) {
       { id: 'openrouter', name: 'OpenRouter', protocol: 'openai', base_url: 'https://openrouter.ai/api/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b:free', quality_model: '', fast_model: '', max_tokens: 8192, has_key: true, builtin: false }];
     let config = { mode: 'proxy', provider: 'deepseek', proxy_port: 18992, sandbox_port: 8991, connections: configs };
     let runtime = { proxy: 'amber', sandbox: 'amber' };
+    const sshHosts = [
+      { key: 'ssh:lab-host', active: true },
+      { key: 'ssh:second-host', active: true },
+      { key: 'ssh:ask-host', active: true, restricted: true },
+    ];
     window.testCalls = [];
     window.__TAURI__ = { core: { invoke: async (cmd, args = {}) => {
       window.testCalls.push({ cmd, args });
@@ -25,6 +30,15 @@ async function fixture(page) {
         ] };
       }
       if (cmd === 'status') return runtime;
+      if (cmd === 'subscription_manage' && args.operation === 'status') return { accounts: [], science: {}, native: {} };
+      if (cmd === 'science_ssh_approvals') {
+        const failures = [];
+        for (const key of args.change?.hosts || []) {
+          if (key === window.sshRejected) failures.push({ key, message: '主机授权被拒绝。' });
+          else sshHosts.find(host => host.key === key).automatic = args.change.enabled;
+        }
+        return { instance: 'fixture-instance', allowed: true, hosts: structuredClone(sshHosts), failures };
+      }
       if (cmd === 'save_connection') {
         const i = config.connections.findIndex((p) => p.id === args.input.id);
         const p = { ...args.input, has_key: Boolean(args.input.key || config.connections[i]?.has_key), key_masked: '••••1234', builtin: config.connections[i]?.builtin || false };
@@ -51,7 +65,6 @@ async function fixture(page) {
       }
       if (cmd === 'one_click_login') { runtime = { proxy: 'green', sandbox: 'green' }; return { msg: '已启动 Science。' }; }
       if (cmd === 'stop_all') runtime = { proxy: 'amber', sandbox: 'amber' };
-      if (cmd === 'read_usage') return { entries: [{ time: 1791547200, provider: 'deepseek', model: 'deepseek-v4-pro', input_tokens: 121, output_tokens: 32, latency_ms: 1234, ok: true }] };
       if (cmd === 'read_logs') return { proxy: '[20:00:00] Local gateway ready\n<unsafe-tag>', sandbox: 'Science ready' };
       if (cmd === 'diagnostics') return { science_installed: true, python: '/usr/bin/python3', config_dir: '~/.csswitch-next', science_data_dir: '~/.claude-science', science_auth_dir: '~/.csswitch-next/shared-science/auth', legacy_sandbox_home: '~/.csswitch-next/sandbox/home', version: '0.4.0', platform: 'aarch64', science_history: { projects: 21, conversations: 78, messages: 32754 } };
       if (cmd === 'set_config') Object.assign(config, args.cfg);
@@ -62,6 +75,51 @@ async function fixture(page) {
 async function edit(page, name = 'DeepSeek') {
   await page.getByRole('button', { name: `编辑 ${name}`, exact: true }).click();
 }
+
+test('SSH batch permissions select eligible hosts, confirm once, retry partial changes and revoke', async ({ page }) => {
+  await fixture(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('button', { name: '查看主机', exact: true }).click();
+  const all = page.getByRole('checkbox', { name: '全选可管理主机' });
+  const lab = page.getByRole('checkbox', { name: '选择 lab-host', exact: true });
+  const second = page.getByRole('checkbox', { name: '选择 second-host', exact: true });
+  const enable = page.getByRole('button', { name: '自动允许', exact: true });
+  const revoke = page.getByRole('button', { name: '撤销允许', exact: true });
+  await expect(page.getByRole('checkbox', { name: '选择 ask-host', exact: true })).toBeDisabled();
+  await expect(enable).toBeDisabled();
+  await all.check();
+  await expect(lab).toBeChecked();
+  await expect(second).toBeChecked();
+  await enable.click();
+  const dialog = page.getByRole('dialog', { name: '允许 2 台主机自动执行远程命令？' });
+  await expect(dialog).toContainText('省略命令预览');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(lab).toBeChecked();
+  await page.evaluate(() => { window.sshRejected = 'ssh:second-host'; });
+  await enable.click();
+  await dialog.getByRole('button', { name: '确认' }).click();
+  await expect(lab.locator('..')).toContainText('已全局允许');
+  await expect(lab).not.toBeChecked();
+  await expect(second).toBeChecked();
+  await expect(page.getByRole('list', { name: '未完成的主机' })).toContainText('second-host');
+  await page.evaluate(() => { window.sshRejected = null; });
+  await enable.click();
+  await page.getByRole('button', { name: '确认', exact: true }).click();
+  await expect(second.locator('..')).toContainText('已全局允许');
+  await all.check();
+  await expect(enable).toBeDisabled();
+  await revoke.click();
+  await page.getByRole('button', { name: '确认', exact: true }).click();
+  await expect(lab.locator('..')).toContainText('逐次审批');
+  await expect(second.locator('..')).toContainText('逐次审批');
+  const changes = await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'science_ssh_approvals' && c.args.change).map(c => c.args.change));
+  expect(changes).toEqual([
+    { hosts: ['ssh:lab-host', 'ssh:second-host'], enabled: true, instance: 'fixture-instance' },
+    { hosts: ['ssh:second-host'], enabled: true, instance: 'fixture-instance' },
+    { hosts: ['ssh:lab-host', 'ssh:second-host'], enabled: false, instance: 'fixture-instance' },
+  ]);
+});
 async function chooseModel(page, role, query, id) {
   await page.getByRole('button', { name: `选择${role}`, exact: true }).click();
   await page.locator('#modelSearch').fill(query);
@@ -225,11 +283,9 @@ test('validation focuses the invalid field and tests neither save nor activate',
   expect(calls.some((c) => ['save_connection', 'select_connection', 'one_click_login'].includes(c.cmd))).toBe(false);
 });
 
-test('logs, usage export, shared history settings, ports and official mode remain functional', async ({ page }) => {
+test('logs, shared history settings, ports and official mode remain functional', async ({ page }) => {
   await fixture(page); await page.goto('/');
-  await page.getByRole('button', { name: '用量统计', exact: true }).click(); await expect(page.locator('table').first()).toContainText('121');
-  const download = page.waitForEvent('download'); await page.getByRole('button', { name: '导出用量 CSV', exact: true }).click();
-  expect((await download).suggestedFilename()).toBe('csswitch-usage.csv');
+  await expect(page.getByRole('button', { name: '用量统计', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '运行日志', exact: true }).click(); await expect(page.locator('#logText')).toContainText('<unsafe-tag>');
   expect(await page.locator('unsafe-tag').count()).toBe(0);
   await page.getByRole('button', { name: '设置', exact: true }).click(); await expect(page.locator('#content')).toContainText('32,754');
@@ -241,9 +297,47 @@ test('logs, usage export, shared history settings, ports and official mode remai
   await page.getByRole('button', { name: '提供商', exact: true }).click();
   await page.getByRole('button', { name: '切换到 GPT', exact: true }).click();
   await page.getByRole('button', { name: '一键开始', exact: true }).click(); await page.getByRole('button', { name: '确认', exact: true }).click();
-  await page.getByRole('button', { name: '官方 Claude', exact: true }).click(); await page.getByRole('button', { name: '确认', exact: true }).click();
+  await page.getByRole('button', { name: '官方账号', exact: true }).click(); await page.getByRole('button', { name: '确认', exact: true }).click();
   await expect(page.getByRole('button', { name: '打开官方 Science', exact: true })).toBeVisible();
-  await expect(page.locator('#runtimeSection')).toHaveCount(0); await expect(page.locator('.connection-row')).toHaveCount(4);
+  await expect(page.locator('.subscription-panel')).toBeVisible();
+  await expect(page.locator('#runtimeSection')).toHaveCount(0);
+  await expect(page.locator('.connection-row')).toHaveCount(0);
+  await expect(page.locator('button[data-view="mcp"]')).toBeHidden();
+  await page.locator('#officialBtn').click();
+  expect(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'open_official'))).toBe(true);
+  await page.getByRole('button', { name: '第三方 API', exact: true }).click();
+  await expect(page.locator('.connection-row')).toHaveCount(4);
+  await expect(page.locator('button[data-view="subscriptions"]')).toBeHidden();
+});
+
+test('canceling a mode change keeps the running API workspace and its connection', async ({ page }) => {
+  await fixture(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: '切换到 GPT', exact: true }).click();
+  await page.locator('#startBtn').click();
+  await page.locator('#confirmDialog button[value="confirm"]').click();
+  await page.getByRole('button', { name: '官方账号', exact: true }).click();
+  await page.locator('#confirmDialog button[value="cancel"]').click();
+  await expect(page.locator('button[data-mode="proxy"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#startBtn')).toHaveText('打开 Science');
+  expect(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'set_mode'))).toBe(false);
+});
+
+test('official Science can open when the saved account list fails to load', async ({ page }) => {
+  await fixture(page);
+  await page.goto('/');
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      if (cmd === 'subscription_manage') throw new Error('账号服务暂不可用');
+      return invoke(cmd, args);
+    };
+  });
+  await page.getByRole('button', { name: '官方账号', exact: true }).click();
+  await expect(page.locator('#notice')).toContainText('账号服务暂不可用');
+  await page.getByRole('button', { name: '打开官方 Science' }).click();
+  expect(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'open_official'))).toBe(true);
+  await expect(page.locator('.nav-item.active')).toHaveText('订阅账号');
 });
 
 test('overview, forms and picker fit desktop and mobile, with dark mode and visible assets', async ({ page }) => {

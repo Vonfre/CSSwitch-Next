@@ -32,8 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from routing import load_profile, profile_from_config, select_model_route
 from science_models import family, configure, canonical
 from responses_adapter import from_chat, to_anthropic as responses_to_anthropic
-from stream_bridge import Bridge, events
-from usage import AnthropicMeter, record
+from stream_bridge import AnthropicStreamValidator, Bridge, events
 from tool_ids import normalize as normalize_tool_ids
 
 
@@ -100,7 +99,6 @@ LOG = None
 PROV_NAME = None  # 运行时设定；模块被 import 做测试时也要有定义，避免 handler NameError
 AUTH_SECRET = None  # 未设则不启用鉴权（保持旧行为）
 CONFIG_PATH = None
-USAGE_PATH = None
 PROBE = False
 CURRENT_ROUTE = ContextVar("csswitch_request_route", default=None)
 
@@ -550,12 +548,6 @@ class H(BaseHTTPRequestHandler):
             self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": safe_error(e)}})
             return False
 
-    def _record(self, started, usage=None, ok=True):
-        try:
-            record(USAGE_PATH, route()["provider"], self.target_model, started, usage, ok, prov()["mode"])
-        except OSError:
-            log("Usage journal unavailable")
-
     # ---- HTTP CONNECT 隧道：Anthropic 域名 fast-fail、其余透传（修 #3） ----
     def do_CONNECT(self):
         # operon 用 https_proxy 走到这里；self.path 形如 "host:port"。
@@ -632,11 +624,8 @@ class H(BaseHTTPRequestHandler):
 
     # ---- DeepSeek：Anthropic 原生透传（改模型名+换鉴权+夹 max_tokens+重试） ----
     def _handle_anthropic(self, areq):
-        started = time.monotonic()
-        usage, success = {}, False
         src = areq.get("model", "?")
         target = resolve_model(src)
-        self.target_model = target
         body = dict(areq)
         body["model"] = target
         if body.get("max_tokens"):
@@ -667,14 +656,14 @@ class H(BaseHTTPRequestHandler):
                 with r:
                     if "text/event-stream" not in ct:
                         raise ValueError("Upstream did not return SSE for a streaming request")
-                    meter = AnthropicMeter()
+                    validator = AnthropicStreamValidator()
                     self.send_response(200)
                     self.send_header("Content-Type", ct)
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
                     headers_sent = True
-                    meter.feed(first)
+                    validator.feed(first)
                     self.wfile.write(hex(len(first))[2:].encode() + b"\r\n" + first + b"\r\n")
                     while True:
                         try:
@@ -685,26 +674,22 @@ class H(BaseHTTPRequestHandler):
                             return
                         if not chunk:
                             break
-                        meter.feed(chunk)
+                        validator.feed(chunk)
                         self.wfile.write(hex(len(chunk))[2:].encode() + b"\r\n" + chunk + b"\r\n")
-                    if not meter.complete:
+                    if not validator.complete:
                         raise ValueError("Upstream stream ended before message_stop")
                     self.wfile.write(b"0\r\n\r\n")
-                    usage = meter.usage
-                success = True
             else:
                 body_bytes, ct = http_post(prov()["url"], data, headers)
                 parsed = json.loads(body_bytes)
                 if parsed.get("type") != "message" or not isinstance(parsed.get("content"), list) or not parsed["content"]:
                     raise ValueError("Upstream did not return an Anthropic message")
-                usage = parsed.get("usage", {})
                 self.send_response(200)
                 self.send_header("Content-Type", ct)
                 self.send_header("Content-Length", str(len(body_bytes)))
                 self.end_headers()
                 headers_sent = True
                 self.wfile.write(body_bytes)
-                success = True
         except urllib.error.HTTPError as e:
             detail = safe_error(e.read().decode("utf-8", "replace"))
             log(f"  !! 上游 HTTP {e.code}: {detail}")
@@ -721,16 +706,12 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send_json(502, {"type": "error", "error": {
                     "type": "api_error", "message": safe_error(e)}})
-        finally:
-            self._record(started, usage, success)
 
     # ---- Qwen：翻译到 OpenAI，非流式取全再按需 SSE 回放 ----
     def _handle_openai(self, areq):
-        started = time.monotonic()
-        usage, success, headers_sent = {}, False, False
+        headers_sent = False
         model_id = areq.get("model", "claude-sonnet-5")
         stream = bool(areq.get("stream"))
-        self.target_model = resolve_model(model_id)
         try:
             try:
                 oreq = anthropic_to_openai(areq)
@@ -766,14 +747,11 @@ class H(BaseHTTPRequestHandler):
                     for event in events(upstream):
                         bridge.responses(event) if responses else bridge.chat(event)
                     bridge.finish()
-                    usage = bridge.usage
             else:
                 raw, _ct = http_post(prov()["url"], data, headers)
                 oresp = json.loads(raw)
                 aresp = responses_to_anthropic(oresp, model_id) if responses else openai_to_anthropic(oresp, model_id)
                 self._send_json(200, aresp)
-                usage = aresp.get("usage", {})
-            success = True
         except urllib.error.HTTPError as e:
             detail = safe_error(e.read().decode("utf-8", "replace"))
             log(f"  !! 上游 HTTP {e.code}: {detail}")
@@ -788,8 +766,6 @@ class H(BaseHTTPRequestHandler):
                     pass
             else:
                 self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": safe_error(e)}})
-        finally:
-            self._record(started, usage, success)
 
     def _replay_as_sse(self, aresp):
         self.send_response(200)
@@ -832,14 +808,13 @@ if __name__ == "__main__":
     ap.add_argument("--log", default=None)
     ap.add_argument("--auth-token", default=None)
     ap.add_argument("--config", default=None)
-    ap.add_argument("--usage-file", default=None)
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--probe-stdin", action="store_true")
     ap.add_argument("--probe-role", choices=("default", "quality", "fast", "fable", "opus", "sonnet", "haiku"), default="default")
     ap.add_argument("--probe-model", default="")
     args = ap.parse_args()
     PROV_NAME = args.provider
-    CONFIG_PATH, USAGE_PATH, PROBE = args.config, args.usage_file, args.probe or args.probe_stdin
+    CONFIG_PATH, PROBE = args.config, args.probe or args.probe_stdin
     PROV = PROVIDERS.get(PROV_NAME)
     LOG = args.log
     try:

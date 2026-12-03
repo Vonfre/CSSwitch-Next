@@ -26,7 +26,7 @@ CSSwitch 的第三方模式有三项相关行为：
 
 ## 本机 Science 的官方 Directory 链路
 
-在 `/Users/zhanghuan/.claude-science/bin/claude-science` 内嵌代码中核对到：
+在 `~/.claude-science/bin/claude-science` 内嵌代码中核对到：
 
 - 目录初始化：`/api/oauth/organizations/{org}/mcp/v2/bootstrap`，读取 SSE 的 `server_base` 和 `completed` 事件。
 - 目录安装：`/api/oauth/organizations/{org}/mcp/remote_servers`，携带目录条目的 UUID。

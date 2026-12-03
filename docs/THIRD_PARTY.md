@@ -1,4 +1,19 @@
-# CC Switch source attribution
+# Third-party source attribution
+
+## Desktop shell (0.9.6)
+
+CSSwitch uses the sidebar directory, page header and segmented mode control from
+[CC Switch v4.0.46](https://github.com/farion1231/cc-switch/releases/tag/v4.0.46),
+commit `5d7c941641df46edb66bde2e63a9305fe830a890`. The component adaptations in
+`desktop/shell/` originate from `src/components/shell/Sidebar.tsx`,
+`src/components/shell/AppPageHeader.tsx` and `src/components/ui/segmented-control.tsx`.
+They render to local markup at build time. CSSwitch binds its own Science views,
+commands and status to those controls. The theme tokens in
+`desktop/src/cc-switch-theme.css` come from the same tag's `src/index.css` and
+`tailwind.config.cjs`.
+
+Copyright (c) 2025 Jason Young. The full MIT license is in
+`desktop/src/assets/cc-switch-LICENSE.txt` and is bundled with the application.
 
 ## Net.Coffee environment dashboard (0.9.0)
 

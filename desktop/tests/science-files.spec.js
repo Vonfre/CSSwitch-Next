@@ -5,7 +5,7 @@ const plugin = readFileSync(new URL('../../scripts/science-files.js', import.met
 
 async function setup(page, enabled = true) {
   const state = { enabled, calls: [] };
-  await page.route('**/__csswitch/files/config', route => route.fulfill({json: {enabled: state.enabled, token: state.enabled ? 'fixture-token' : null}}));
+  await page.route('**/__csswitch/files/config', route => route.fulfill({json: {enabled: state.enabled, token: state.enabled ? 'fixture-token' : null, openExtensions:['png','docx']}}));
   await page.route('**/__csswitch/files/action', async route => {
     state.calls.push({body: route.request().postDataJSON(), headers: route.request().headers()});
     await route.fulfill({ status: state.error ? 404 : 200, json: state.error ? {error: state.error} : {message: '已在 Finder 中显示。'} });
@@ -53,6 +53,68 @@ async function menu(page, kind = 'artifact', extra = {}) {
   }, {kind, extra});
 }
 
+async function generatedTray(page) {
+  await page.evaluate(() => {
+    const tray = document.createElement('div');
+    tray.dataset.testid = 'turn-artifact-tray';
+    window.nativeCardClicks = [];
+    for (const [name, version] of [['稿件.DOCX', 'historical'], ['analysis.sh', 'script'], ['稿件.DOCX', null]]) {
+      const button = document.createElement('button');
+      button.dataset.testid = 'turn-tray-card';
+      button.innerHTML = '<span></span>';
+      button.firstChild.textContent = name;
+      button.onclick = () => window.nativeCardClicks.push(version);
+      button.__reactFiber$fixture = {return: {memoizedProps: {
+        a: {artifact_id:'art_1',version_id:version,filename:name}, onOpen(){}, onMenu(){},
+      }}};
+      tray.append(button);
+    }
+    document.body.prepend(tray);
+  });
+}
+
+test('single click or Enter on a Generated document opens its exact version without opening the viewer twice', async ({page}) => {
+  const state = await setup(page); await menu(page);
+  await expect(page.getByRole('menuitem',{name:'用默认应用打开'})).toBeVisible();
+  await generatedTray(page);
+  const card = page.getByTestId('turn-tray-card').first();
+  await card.locator('span').dblclick();
+  await expect.poll(() => state.calls.length).toBe(1);
+  expect(state.calls[0].body).toEqual({artifactId:'art_1',versionId:'historical',action:'open'});
+  await expect(page.getByRole('status')).toBeVisible();
+  await card.press('Enter');
+  await expect.poll(() => state.calls.length).toBe(2);
+  expect(await page.evaluate(() => window.nativeCardClicks)).toEqual([]);
+});
+
+test('unsupported, unverified, modified, disabled and synthetic card clicks keep native behavior', async ({page}) => {
+  const state = await setup(page); await menu(page);
+  const open = page.getByRole('menuitem',{name:'用默认应用打开'});
+  await expect(open).toBeVisible();
+  await generatedTray(page);
+  const cards = page.getByTestId('turn-tray-card');
+  await cards.nth(1).click();
+  await cards.nth(2).click();
+  await cards.first().click({modifiers:['Shift']});
+  await cards.first().click({button:'right'});
+  await cards.first().evaluate(button=>button.click());
+  state.enabled = false;
+  await expect(open).toHaveCount(0, {timeout:6000});
+  await cards.first().click();
+  expect(state.calls).toEqual([]);
+  expect(await page.evaluate(() => window.nativeCardClicks)).toEqual(['script', null, 'historical','historical','historical']);
+});
+
+test('a missing local document falls back to the same native preview and reports the reason', async ({page}) => {
+  const state = await setup(page); state.error = '本地文件已移动或删除，无法打开。';
+  await menu(page); await expect(page.getByRole('menuitem',{name:'用默认应用打开'})).toBeVisible();
+  await generatedTray(page);
+  await page.getByTestId('turn-tray-card').first().click();
+  await expect(page.getByRole('alert')).toContainText(state.error);
+  expect(state.calls).toHaveLength(1);
+  expect(await page.evaluate(() => window.nativeCardClicks)).toEqual(['historical']);
+});
+
 test('file plugin is independent of translation, adds once, and live disable restores menu', async ({page}) => {
   const state = await setup(page, false); await menu(page);
   await expect(page.locator('[data-csswitch-files]')).toHaveCount(0);
@@ -89,6 +151,31 @@ test('library, generated files and inline references prefer clicked menu over en
     expect(state.calls.at(-1).body).toEqual({artifactId:'from_menu',versionId:'v3',action:'reveal'});
     await expect(page.getByRole('menuitem',{name:'在文件夹中显示'})).toBeEnabled();
   }
+});
+
+test('streaming a conversation does not rescan the document and a newly labeled menu is recognized', async ({page}) => {
+  await setup(page);
+  await menu(page, 'tray');
+  await expect(page.getByRole('menuitem', {name:'用默认应用打开'})).toBeVisible();
+  await page.evaluate(async () => {
+    const query = document.querySelectorAll.bind(document);
+    window.fullFileMenuScans = 0;
+    document.querySelectorAll = selector => {
+      if (selector.includes('[data-testid="file-context-menu"]')) window.fullFileMenuScans++;
+      return query(selector);
+    };
+    const menu = document.querySelector('[role="menu"]');
+    menu.removeAttribute('role');
+    const transcript = document.body.appendChild(document.createElement('article'));
+    for (let i = 0; i < 12; i++) {
+      transcript.append(document.createElement('span'));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  });
+  await expect(page.locator('[data-csswitch-files]')).toHaveCount(0);
+  await page.evaluate(() => document.querySelector('[aria-label="Artifact actions"]').setAttribute('role', 'menu'));
+  await expect(page.getByRole('menuitem', {name:'用默认应用打开'})).toBeVisible();
+  expect(await page.evaluate(() => window.fullFileMenuScans)).toBe(0);
 });
 
 test('preview uses displayed historical version, active React tree and image wrappers', async ({page}) => {

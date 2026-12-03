@@ -4,7 +4,9 @@
   window.__csswitchFilesLoaded = true;
   const menus = '[role="menu"][aria-label="Artifact actions"],[role="menu"][aria-label="File actions"],[role="menu"][aria-label="文件操作"],[data-testid="file-context-menu"]';
   const installed = new Map();
-  let enabled = false, token = '', busy = false, scheduled = false, toast, toastTimer;
+  const generatedCard = 'button[data-testid="turn-tray-card"]';
+  let openExtensions = new Set();
+  let enabled = false, token = '', busy = false, toast, toastTimer;
   const invalid = () => { throw new Error('无法确认此菜单的文件或版本，请重新打开文件预览后重试。'); };
   function identity(id, version) {
     if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) ||
@@ -24,14 +26,18 @@
     if (pending.length || found.size !== 1) return invalid();
     return [...found][0];
   }
+  function currentFiber(element) {
+    let node = element[Object.keys(element).find(key => key.startsWith('__reactFiber$'))];
+    if (!node) return null;
+    let root = node;
+    for (let n = 0; root.return && n < 200; n++) root = root.return;
+    if (root.stateNode?.current && root.stateNode.current !== root) return node.alternate;
+    return node;
+  }
   function menuIdentity(menu) {
     // These are native React view models, scoped to the clicked menu. A filename
     // is not an identity: different conversations and versions can share one.
-    let node = menu[Object.keys(menu).find(key => key.startsWith('__reactFiber$'))];
-    if (!node) return invalid();
-    let root = node;
-    for (let n = 0; root.return && n < 200; n++) root = root.return;
-    if (root.stateNode?.current && root.stateNode.current !== root) node = node.alternate;
+    let node = currentFiber(menu);
     let position;
     for (let depth = 0; node && depth < 16; depth++, node = node.return) {
       const props = node.memoizedProps || {};
@@ -74,6 +80,21 @@
     }
     return invalid();
   }
+  function generatedIdentity(card) {
+    // Science 0.1.72 / 0.1.76 pass this exact version record to the tray
+    // card, including document cards without an image or a download link.
+    let node = currentFiber(card);
+    for (let depth = 0; node && depth < 8; depth++, node = node.return) {
+      const props = node.memoizedProps;
+      if (props?.['data-testid'] === 'turn-artifact-tray') break;
+      if (typeof props?.onOpen !== 'function' || typeof props?.onMenu !== 'function') continue;
+      const record = props.a;
+      const extension = typeof record?.filename === 'string' && /\.([a-z0-9]+)$/i.exec(record.filename)?.[1].toLowerCase();
+      if (!openExtensions.has(extension) || !record.version_id) return null;
+      try { return identity(record.artifact_id, record.version_id); } catch { return null; }
+    }
+    return null;
+  }
   function announce(message, error = false) {
     clearTimeout(toastTimer); toast?.remove();
     toast = document.createElement('div');
@@ -86,14 +107,14 @@
     close.onclick = () => toast?.remove(); toast.append(text, close); document.body.append(toast);
     toastTimer = setTimeout(() => toast?.remove(), error ? 12000 : 4500);
   }
-  async function perform(event, menu, action) {
-    event.preventDefault(); event.stopPropagation();
-    if (!event.isTrusted || !enabled || !menu.isConnected || busy) return;
+  async function perform(getTarget, action, openPreview) {
+    if (busy) return;
     busy = true;
     installed.forEach(({group}) => group.querySelectorAll('button').forEach(button => { button.disabled = true; }));
     try {
-      const target = menuIdentity(menu);
+      const target = getTarget();
       const headers = { 'Content-Type': 'application/json', 'X-CSSwitch-Files': token };
+      const payload = { ...target, action };
       const bootstrap = window.__OPERON__;
       if (bootstrap?.token) {
         const base = new URL(bootstrap.baseUrl || '/', location.origin);
@@ -101,11 +122,14 @@
         headers.Authorization = 'Bearer ' + bootstrap.token;
       }
       const response = await fetch('/__csswitch/files/action', {
-        method: 'POST', credentials: 'same-origin', redirect: 'error', headers,
-        body: JSON.stringify({ ...target, action }), signal: AbortSignal.timeout(30000),
+        method: 'POST', credentials: 'same-origin', redirect: 'error', referrerPolicy: 'no-referrer', headers,
+        body: JSON.stringify(payload), signal: AbortSignal.timeout(30000),
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || '本地文件打开失败。');
+      if (!response.ok) {
+        if (response.status === 404 || response.status === 422) openPreview?.();
+        throw new Error(result.error || '本地文件打开失败。');
+      }
       announce(result.message || '已打开本地文件。');
     } catch (error) {
       announce(error.name === 'TimeoutError' ? '打开请求超时，请先检查本机应用是否已经打开文件。' : error.message || '本地文件打开失败。', true);
@@ -113,6 +137,20 @@
       busy = false;
       installed.forEach(({group}) => group.querySelectorAll('button').forEach(button => { button.disabled = false; }));
     }
+  }
+  function clickGenerated(event) {
+    if (!event.isTrusted || event.defaultPrevented || event.button !== 0 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const card = event.target.closest?.('button,a,input,[role="button"]');
+    if (!card?.matches(generatedCard) || card.disabled || !card.closest('[data-testid="turn-artifact-tray"]')) return;
+    const file = generatedIdentity(card);
+    if (!file) return;
+    event.preventDefault(); event.stopPropagation();
+    if (event.detail > 1) return;
+    void perform(() => file, 'open', () => {
+      const current = card.isConnected && generatedIdentity(card);
+      if (current?.artifactId === file.artifactId && current.versionId === file.versionId) card.click();
+    });
   }
   function fit(menu) {
     menu.style.maxHeight = 'calc(100vh - 16px)'; menu.style.overflowY = 'auto';
@@ -144,7 +182,10 @@
       const highlight = () => { button.style.background = 'color-mix(in srgb,currentColor 9%,transparent)'; };
       const reset = () => { button.style.background = 'transparent'; };
       button.onmouseenter = button.onfocus = highlight; button.onmouseleave = button.onblur = reset;
-      button.addEventListener('click', event => perform(event, menu, action));
+      button.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        if (event.isTrusted && enabled && menu.isConnected) void perform(() => menuIdentity(menu), action);
+      });
       button.addEventListener('keydown', event => {
         if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault(); event.stopPropagation();
@@ -160,25 +201,61 @@
   function unmount(menu, record) {
     record.group.remove(); Object.assign(menu.style, record.saved); installed.delete(menu);
   }
-  function scan() {
-    scheduled = false;
-    for (const [menu, record] of installed) {
-      if (!enabled || !menu.isConnected || !menu.matches(menus) || !menu.contains(record.group)) unmount(menu, record);
-    }
-    if (enabled) document.querySelectorAll(menus).forEach(menu => { if (!installed.has(menu)) mount(menu); });
-    observer.takeRecords();
+  function addMenu(menu) {
+    if (!installed.has(menu)) mount(menu);
   }
-  function schedule() { if (!scheduled) { scheduled = true; setTimeout(scan, 0); } }
-  const observer = new MutationObserver(schedule);
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'data-testid'] });
+  function findMenus(root) {
+    if (root.matches?.(menus)) addMenu(root);
+    if (root.firstElementChild) root.querySelectorAll(menus).forEach(addMenu);
+  }
+  const observer = new MutationObserver(records => {
+    for (const [menu, record] of installed) {
+      if (!menu.isConnected || !menu.matches(menus)) unmount(menu, record);
+      else if (!menu.contains(record.group)) {
+        unmount(menu, record);
+        addMenu(menu);
+      }
+    }
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        if (record.target.isConnected && record.target.matches(menus)) addMenu(record.target);
+      } else {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1 && node.isConnected && !node.hasAttribute('data-csswitch-files')) findMenus(node);
+        }
+      }
+    }
+  });
+  function setEnabled(value) {
+    if (value === enabled) return;
+    enabled = value;
+    if (enabled) {
+      document.addEventListener('click', clickGenerated, true);
+      observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['role', 'aria-label', 'data-testid'] });
+      findMenus(document);
+    } else {
+      document.removeEventListener('click', clickGenerated, true);
+      observer.disconnect();
+      installed.forEach((record, menu) => unmount(menu, record));
+    }
+  }
   window.addEventListener('resize', () => installed.forEach((_, menu) => fit(menu)));
+  async function readConfig(url, credentials) {
+    const response = await fetch(url, { credentials, cache: 'no-store', redirect: 'error', referrerPolicy:'no-referrer', signal: AbortSignal.timeout(2500) });
+    if (!response.ok) throw new Error();
+    return response.json();
+  }
+  let refreshing = false;
   async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
     try {
-      const response = await fetch('/__csswitch/files/config', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(2500) });
-      if (!response.ok) throw new Error();
-      const config = await response.json(); enabled = config.enabled === true && typeof config.token === 'string'; token = enabled ? config.token : '';
-    } catch { enabled = false; token = ''; }
-    schedule();
+      const config = await readConfig('/__csswitch/files/config', 'same-origin');
+      token = config.enabled === true && typeof config.token === 'string' ? config.token : '';
+      openExtensions = new Set(Array.isArray(config.openExtensions) ? config.openExtensions : []);
+      setEnabled(Boolean(token));
+    } catch { token = ''; setEnabled(false); }
+    finally { refreshing = false; }
   }
   refresh(); setInterval(refresh, 3000);
 })();

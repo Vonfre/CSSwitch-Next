@@ -25,14 +25,21 @@ async function setup(page, offline = false, unified = false) {
     const discovered = () => window.discoveryFixture || defaultDiscovery;
     const withLocations = item => { item.locations ||= [{source:item.source,key:item.key,path:item.path || '/fixture/'+item.source+'/'+item.name}]; return item; };
     const countedSources = () => agentSources.map(source => ({...source, count:discovered().filter(item => withLocations(item).locations.some(l => l.source === source.id && !l.disabled)).length, pausedCount:discovered().filter(item => withLocations(item).locations.some(l => l.source === source.id && l.disabled)).length}));
-    const repos = []; const pricing = { 'gpt-research': { input: 2, output: 8, cache_read: 0.2, cache_write: 2.5 } };
-    let features = {science_local_mcp:true, science_zh:false, science_zh_online:false, science_zh_engine:'edge', science_local_files:false};
+    const repos = [];
+    let mode = 'proxy';
+    const features = {science_local_mcp:true, science_zh:false, science_zh_online:false, science_zh_engine:'edge', science_local_files:false};
     window.testCalls = []; window.__TAURI__ = { core: { invoke: async (cmd, args = {}) => {
       window.testCalls.push({ cmd, args });
-      if (cmd === 'get_config') return { ...features, provider: 'test', mode: 'proxy', proxy_port: 18992, sandbox_port: 8991, connections: [{ id: 'test', name: '研究 API', protocol: 'responses', model: 'gpt-research', base_url: 'https://example.com', has_key: true }] };
-      if (cmd === 'set_science_features') { features={...features, science_local_mcp:args.localMcp, science_zh:args.zh, ...(args.localFiles === undefined ? {} : {science_local_files:args.localFiles}), ...(args.onlineZh === undefined ? {} : {science_zh_online:args.onlineZh}), ...(args.translationEngine === undefined ? {} : {science_zh_engine:args.translationEngine})};return {message:'插件设置已保存。'}; }
+      if (cmd === 'get_config') return { ...features, provider: 'test', mode, proxy_port: 18992, sandbox_port: 8991, connections: [{ id: 'test', name: '研究 API', protocol: 'responses', model: 'gpt-research', base_url: 'https://example.com', has_key: true }] };
+      if (cmd === 'set_mode') { mode = args.mode; return; }
+      if (cmd === 'subscription_manage') return { accounts: [], science: { running: false }, native: {} };
+      if (cmd === 'set_science_features') {
+        const fields = { localMcp: 'science_local_mcp', zh: 'science_zh', localFiles: 'science_local_files',
+          onlineZh: 'science_zh_online', translationEngine: 'science_zh_engine' };
+        for (const [key, value] of Object.entries(args)) features[fields[key]] = value;
+        return { message: '插件设置已保存。' };
+      }
       if (cmd === 'status') return { proxy: 'amber', sandbox: 'amber' };
-      if (cmd === 'read_usage') return { entries: Array.from({ length: 31 }, (_, i) => ({ time: now - i * 3600, provider: i === 30 ? 'other' : 'test', model: i === 30 ? 'unpriced' : 'gpt-research', protocol: 'responses', input_tokens: 1000, output_tokens: 250, cache_read_input_tokens: 400, latency_ms: 850, ok: i !== 1 })) };
       if (cmd === 'mcp_manage') {
         const { operation: op, params: p } = args;
         if (offline && op.startsWith('skills_')) throw new Error('请先启动第三方 Science。');
@@ -93,8 +100,6 @@ async function setup(page, offline = false, unified = false) {
             return {idx,role:i%2?'assistant':'user',text,...(idx===1?{blocks:[{type:'text',text},{type:'tool_use',name:'PubMed',text:'{"query":"protein structure validation"}'},{type:'tool_result',text:'检索完成：找到 12 篇相关文献。'}]}:{})};
           }) };
         }
-        if (op === 'pricing_get') return { pricing: structuredClone(pricing) };
-        if (op === 'pricing_save') pricing[p.model] = p.rates;
         return { message: '已保存。' };
       }
     } } };
@@ -186,7 +191,7 @@ test('local import remains disabled when Science policy blocks custom skills', a
 
 test('sessions filter, paginate, render escaped transcripts, export all pages, rename and archive', async ({ page }) => {
   const errors = []; page.on('pageerror', e => errors.push(e.message));
-  await setup(page); await page.getByRole('button', { name: '会话管理', exact: true }).click();
+  await setup(page); await page.getByRole('button', { name: '本机会话', exact: true }).click();
   await expect(page.locator('.session-row')).toHaveCount(25); await page.getByRole('button', { name: '下一页', exact: true }).click(); await expect(page.locator('.session-row')).toHaveCount(3);
   await page.getByRole('button', { name: '上一页', exact: true }).click();
   await page.getByRole('button', { name: '查看 蛋白质结构研究', exact: true }).click(); await expect(page.locator('.message')).toHaveCount(100);
@@ -198,21 +203,6 @@ test('sessions filter, paginate, render escaped transcripts, export all pages, r
   await expect(page.locator('.session-row')).toContainText('新研究名称'); await page.getByRole('button', { name: '归档 新研究名称', exact: true }).click(); await expect(page.locator('.session-row')).toHaveCount(0);
   await page.getByRole('button', { name: '已归档', exact: true }).click(); await page.getByRole('button', { name: '恢复 新研究名称', exact: true }).click();
   await page.getByRole('button', { name: '全部会话', exact: true }).click(); await page.getByLabel('搜索会话').fill('新研究'); await expect(page.locator('.session-row')).toHaveCount(1); expect(errors).toEqual([]);
-});
-
-test('usage filters, pagination, cache-aware costs, pricing persistence and filtered export', async ({ page }) => {
-  await setup(page); await page.getByRole('button', { name: '用量统计', exact: true }).click();
-  await expect(page.locator('.metrics')).toContainText('1 条请求未设置定价'); await expect(page.locator('#usageChart .chart-column')).toHaveCount(14);
-  // Responses input includes cached tokens: (600*2 + 250*8 + 400*.2)/1e6 = .00328.
-  await expect(page.locator('#requestTable')).toContainText('$0.0033');
-  await page.getByRole('button', { name: '请求记录', exact: true }).click(); await expect(page.locator('#requestTable tbody tr')).toHaveCount(25);
-  await page.getByRole('button', { name: '下一页', exact: true }).click(); await expect(page.locator('#requestTable tbody tr')).toHaveCount(6);
-  await page.getByLabel('用量提供商').selectOption('other'); await expect(page.locator('#requestTable tbody tr')).toHaveCount(1);
-  const download = page.waitForEvent('download'); await page.getByRole('button', { name: '导出用量 CSV' }).click(); expect((await download).suggestedFilename()).toBe('csswitch-usage.csv');
-  await page.getByRole('button', { name: '模型定价', exact: true }).click(); await page.getByRole('button', { name: '添加模型定价' }).click();
-  await page.getByLabel('模型 ID').fill('unpriced'); await page.getByLabel('输入（USD / 百万 Tokens）', { exact: true }).fill('1'); await page.getByLabel('输出（USD / 百万 Tokens）', { exact: true }).fill('4'); await page.getByRole('button', { name: '保存定价' }).click();
-  await page.getByRole('button', { name: '总览', exact: true }).click(); await expect(page.locator('.metrics')).toContainText('$0.0016');
-  await page.getByRole('button', { name: '刷新状态', exact: true }).click(); await expect(page.locator('.metrics')).toContainText('$0.0016');
 });
 
 test('MCP search and cc-switch JSON import validate before native mutations, skip duplicates and clear secrets', async ({ page }) => {
@@ -232,7 +222,7 @@ test('management pages fit small windows, support dark mode and have no script e
   await page.evaluate(()=>window.useDesignPreview());
   for (const [width, height] of [[1200, 820], [980, 720], [390, 844]]) {
     await page.setViewportSize({ width, height });
-    for (const [label, id] of [['MCP 管理', 'mcp'], ['Skills 管理', 'skills'], ['用量统计', 'usage'], ['会话管理', 'sessions']]) {
+    for (const [label, id] of [['MCP 管理', 'mcp'], ['Skills 管理', 'skills'], ['本机会话', 'sessions']]) {
       await page.getByRole('button', { name: label, exact: true }).click(); await expect(page.locator('#content')).toHaveAttribute('aria-busy', 'false');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.screenshot({ path: `../artifacts/screenshots/${id}-workspace-${width}.png`, fullPage: true });
@@ -291,7 +281,7 @@ test('check and update a managed skill preserves its disabled state and original
 });
 
 test('session reader opens from the full-width list, renders Markdown, filters tools, searches loaded content and navigates outline', async ({ page }) => {
-  await setup(page); await page.getByRole('button',{name:'会话管理',exact:true}).click();
+  await setup(page); await page.getByRole('button',{name:'本机会话',exact:true}).click();
   await page.getByRole('button',{name:'查看 蛋白质结构研究',exact:true}).click();
   await expect(page.locator('.markdown h2')).toContainText('结构验证方案'); await expect(page.locator('.markdown table')).toHaveCount(1);
   await expect(page.getByRole('button',{name:'复制代码',exact:true})).toBeVisible();
@@ -329,7 +319,7 @@ test('manually imported skills update from new files only when the user selects 
 test('untrusted Markdown cannot execute HTML, retain unsafe URLs or load remote images', async ({page})=>{
   const remote=[];page.on('request',r=>{if(r.url().includes('tracking.example'))remote.push(r.url());});
   await setup(page);await page.evaluate(()=>{window.readerFixture='<img src="https://tracking.example/pixel" onerror="window.readerExecuted=true">\n\n<script>window.readerExecuted=true</script>\n\n[unsafe](javascript:window.readerExecuted=true)\n\n![remote image](https://tracking.example/image.png)';});
-  await page.getByRole('button',{name:'会话管理',exact:true}).click();
+  await page.getByRole('button',{name:'本机会话',exact:true}).click();
   await page.getByRole('button',{name:'查看 蛋白质结构研究',exact:true}).click();
   await expect(page.locator('#sessionReader')).toContainText('remote image');
   await expect(page.locator('.markdown img, .markdown script, .markdown [onerror], .markdown a[href^="javascript:"]')).toHaveCount(0);
@@ -337,7 +327,7 @@ test('untrusted Markdown cannot execute HTML, retain unsafe URLs or load remote 
 });
 
 test('cc-switch session list groups projects and opens a full-window reader without loading content in the list', async ({page})=>{
-  await setup(page);await page.getByRole('button',{name:'会话管理',exact:true}).click();
+  await setup(page);await page.getByRole('button',{name:'本机会话',exact:true}).click();
   await expect(page.locator('.sessions-layout')).toHaveCount(0);await expect(page.locator('#sessionReader')).toHaveCount(0);
   expect(await page.evaluate(()=>window.testCalls.filter(c=>c.args.operation==='session_messages').length)).toBe(0);
   await expect(page.locator('.session-group')).toHaveCount(2);await expect(page.locator('.session-group').first()).toHaveAttribute('open','');
@@ -361,7 +351,7 @@ test('session execution timeline pairs tool results, preserves failures, expands
     {idx:4,role:'user',blocks:[{type:'tool_result',tool_use_id:'call-2',text:'文件已更新'}]},
     {idx:5,role:'assistant',text:'## 更新完成\n\n已修复输入检查。'}
   ];});
-  await page.getByRole('button',{name:'会话管理',exact:true}).click();await page.getByRole('button',{name:'查看 蛋白质结构研究',exact:true}).click();
+  await page.getByRole('button',{name:'本机会话',exact:true}).click();await page.getByRole('button',{name:'查看 蛋白质结构研究',exact:true}).click();
   await expect(page.locator('.message.user')).toHaveCount(1);await expect(page.locator('.execution-timeline')).toHaveCount(1);
   await expect(page.locator('#readerStats')).toContainText('1 次提问 · 2 次工具调用');
   await expect(page.locator('.execution-timeline')).toContainText('1 个失败');await expect(page.locator('.timeline-step')).toHaveCount(3);
@@ -405,6 +395,41 @@ test('Science plugin switches persist independently and stay reversible', async 
   await expect(page.getByRole('switch',{name:'Science 页面汉化'})).toHaveAttribute('aria-checked','false');
 });
 
+
+test('translation is third-party only and local file preferences work across official and API modes', async ({ page }) => {
+  await setup(page);
+  const settings = page.getByRole('button', { name: '设置', exact: true });
+  const translation = page.getByRole('switch', { name: 'Science 页面汉化' });
+  const engine = page.getByLabel('翻译方式', { exact: true });
+  const files = page.getByRole('switch', { name: '本地文件打开' });
+
+  await settings.click();
+  await translation.click();
+  await engine.selectOption('api');
+  await expect(engine).toHaveValue('api');
+  await page.locator('button[data-mode="official"]').click();
+  await settings.click();
+  await expect(translation).toHaveCount(0);
+  await expect(engine).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '页面汉化说明' })).toHaveCount(0);
+  await expect(page.getByText(/官方账号和第三方 API 共用此设置/)).toContainText('打开官方 Science');
+  await files.click();
+  await expect(files).toBeChecked();
+  expect(await page.evaluate(() => window.testCalls.filter(c => c.cmd === 'set_science_features').at(-1).args))
+    .toEqual({ localFiles: true });
+
+  await page.locator('button[data-mode="proxy"]').click();
+  await settings.click();
+  await expect(translation).toBeChecked();
+  await expect(engine).toHaveValue('api');
+  await expect(files).toBeChecked();
+  await expect(page.getByText(/官方账号和第三方 API 共用此设置/)).toContainText('提供商');
+  await files.click();
+  await expect(files).not.toBeChecked();
+  await page.locator('button[data-mode="official"]').click();
+  await settings.click();
+  await expect(files).not.toBeChecked();
+});
 
 test('Claude hosted MCP blocked by launch policy is clearly labeled and cannot be enabled', async ({ page }) => {
   await setup(page); await page.evaluate(()=>window.addHostedFixture());

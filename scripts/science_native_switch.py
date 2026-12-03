@@ -127,15 +127,16 @@ class NativeSwitcher:
     def token_path(self, account):
         return self.native / '.oauth-tokens' / (checked_uuid(account) + '.enc')
 
-    def summary(self):
+    def summary(self, science=None):
         active = self.active()
         state = self.store.snapshot()
         current = next((i for i, a in state['accounts'].items() if a['account_uuid'] == active.get('account_uuid')), None)
         journal = self.json_file(self.journal, {})
         authenticated = False
         try:
-            if self.manager.science_state().get('running'):
-                opener, origin = self.local_client()
+            science = self.manager.science_state() if science is None else science
+            if science.get('running') and science.get('port'):
+                opener, origin = self.local_client(science['port'])
                 with opener.open(origin + '/api/auth/status', timeout=5) as response:
                     login = json.load(response)
                 authenticated = bool(login.get('authenticated') and login.get('account_uuid') == active.get('account_uuid')
@@ -294,19 +295,21 @@ class NativeSwitcher:
         env = {k: v for k, v in os.environ.items() if k not in (
             'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
             'ANTHROPIC_ORGANIZATION_ID', 'BUN_OPTIONS') and not k.startswith('OPERON_AUTH_')}
-        if gateway:
+        if gateway or hot:
             env['ANTHROPIC_BASE_URL'] = self.manager.base_url()
-        self.manager.run(self.manager.science, ['serve', '--detached', '--no-browser'], timeout=180, env=env)
+        serve = ['serve', '--detached', '--no-browser']
+        self.manager.run(self.manager.science, serve, timeout=180, env=env)
         state = self.manager.science_state()
         if not state.get('running'):
             raise SubscriptionError('Science 尚未启动，请检查本地服务。')
         return state
 
-    def local_client(self):
+    def local_client(self, port=None):
         # Mint an official single-use local login URL; consume it in memory only.
         raw = self.manager.run(self.manager.science, ['url']).stdout
         urls = re.findall(r'http://[^\s\x1b]+', raw)
-        port = self.manager.science_state().get('port')
+        if port is None:
+            port = self.manager.science_state().get('port')
         url = next((u for u in urls if urllib.parse.urlsplit(u).hostname in ('localhost', '127.0.0.1')
                     and urllib.parse.urlsplit(u).port == port), None)
         if not url:
@@ -457,12 +460,12 @@ class NativeSwitcher:
         operation['phase'] = 'rolled_back'
         private_write(self.journal, json.dumps(operation).encode())
         self.open_gui()
-        return {'message': '已恢复原 Science 登录与会话工作区。已有恢复数据均已保留。'}
+        return {'message': '已恢复原 Science 登录与会话工作区。已有恢复数据均已保留。', 'opened_science': True}
 
-    def ensure_login_switch_idle(self):
+    def ensure_login_switch_idle(self, operation='同步 Science 登录'):
         health = self.manager.health()
         if health and health.get('active_requests'):
-            raise SubscriptionError('当前回复尚未结束，请完成后再同步 Science 登录。优先消耗设置仍可免重启更改。')
+            raise SubscriptionError(f'当前回复尚未结束，请完成后再{operation}。优先消耗设置仍可免重启更改。')
         active = self.active()
         if not active.get('org_uuid'):
             return
@@ -471,7 +474,7 @@ class NativeSwitcher:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
                 busy = db.execute("SELECT 1 FROM frames WHERE status IN ('processing','running','pending','queued') LIMIT 1").fetchone()
             if busy:
-                raise SubscriptionError('Science 仍有任务运行，请任务完成或暂停后再同步登录。未中断任务，也未修改登录。')
+                raise SubscriptionError(f'Science 仍有任务运行，请在任务完成或暂停后再{operation}。')
 
     def switch(self, ident, preserve_hot=False):
         state = self.store.snapshot()
@@ -502,7 +505,7 @@ class NativeSwitcher:
                     self.launch()
             self.verify_login(account)
             self.open_gui()
-            return {'message': 'Science 已登录此账号。打开原会话后可继续或 Resume。'}
+            return {'message': 'Science 已登录此账号。打开原会话后可继续或 Resume。', 'opened_science': True}
         if hot:
             self.ensure_login_switch_idle()
         version = self.manager.run(self.manager.science, ['--version']).stdout
@@ -624,7 +627,7 @@ class NativeSwitcher:
             self.open_gui()
             return {'message': ('已同步 Science 真实登录邮箱并验证成功，免重启推理切换已重新接入。项目和会话已保留。' if hot else '已切换 Science 真实登录账号并验证成功。原项目与会话已保留；中断会话请点击 Resume 继续。' if transfer_history else
                                 '已更新并验证 Science 官方登录，原项目与会话保持不变。'),
-                    'native_login_verified': True, 'history_transferred': transfer_history, 'history_shared': True, 'counts': operation.get('counts')}
+                    'opened_science': True, 'native_login_verified': True, 'history_transferred': transfer_history, 'history_shared': True, 'counts': operation.get('counts')}
         except Exception as exc:
             # Never roll back an account's rotated token to a stale pre-launch copy.
             # Preserve the target's latest native token before restoring old login.

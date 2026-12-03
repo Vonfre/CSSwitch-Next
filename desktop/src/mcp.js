@@ -2,10 +2,10 @@
 const mcpState = { data: null, error: '', tools: null, server: null, search: '', source: 'all', bound: 'all' };
 async function mcpCall(operation, params = {}) { return call('mcp_manage', { operation, params }); }
 async function loadMcp() {
-  mcpState.data = null; mcpState.error = ''; mcpState.tools = null;
   if (!native()) { mcpState.error = '请在桌面应用中管理 MCP。'; return; }
-  try { mcpState.data = await mcpCall('list'); }
-  catch (e) { mcpState.error = String(e.message || e); }
+  try { mcpState.data = await mcpCall('list'); mcpState.error = ''; }
+  catch (e) { mcpState.data = null; mcpState.error = String(e.message || e); }
+  mcpState.tools = null;
 }
 const mcpSources = { 'local-stdio': '本地 stdio', custom: '远程 MCP', bundled: 'Science 内置', directory: 'Claude 目录', antmcp: '托管 MCP' };
 const mcpStatuses = { connected: '已连接', connecting: '连接中', pending: '加载中', failed: '连接失败', error: '连接失败', auth_required: '需要授权', disabled: '已停用', loaded: '工具已加载' };

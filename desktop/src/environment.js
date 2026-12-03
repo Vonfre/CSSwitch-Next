@@ -1,5 +1,24 @@
 // Native monitoring only reads public network data. No subscription command here.
-const environmentState = { data: null, busy: false, error: '', generation: 0 };
+const environmentState = { official: false, entry: 0, revision: 0, data: null, busy: false, error: '', cancelUDP: null };
+
+function environmentCurrent(entry = environmentState.entry) {
+  return environmentState.official && state.config?.mode === 'official' && entry === environmentState.entry;
+}
+
+function syncEnvironmentWorkspace() {
+  const official = state.config?.mode === 'official';
+  if (official !== environmentState.official) {
+    environmentState.entry++;
+    environmentState.official = official;
+    environmentState.cancelUDP?.();
+    environmentState.cancelUDP = null;
+    environmentState.data = null;
+    environmentState.error = '';
+    environmentState.busy = false;
+    if (official && native()) void environmentAction('enter');
+  }
+  updateEnvironmentIndicators();
+}
 
 function environmentStale(data = environmentState.data) {
   const age = Date.now() / 1000 - (data?.checked_at || 0);
@@ -7,6 +26,7 @@ function environmentStale(data = environmentState.data) {
 }
 function environmentSummary() {
   const d = environmentState.data;
+  if (environmentState.busy) return { label: '正在检测', tone: 'notice' };
   if (environmentState.error) return { label: '检测不可用', tone: 'unknown' };
   if (!d) return { label: '待检测', tone: 'unknown' };
   if (d.refresh_deferred_until > Date.now() / 1000) return { label: '检测服务冷却中', tone: 'notice' };
@@ -22,14 +42,19 @@ function environmentIP(value) {
   return value.includes(':') ? value.split(':').slice(0, 2).join(':') + ':••••' : value.split('.').slice(0, 2).join('.') + '.•••.•••';
 }
 function updateEnvironmentIndicators() {
+  const badge = $('#environmentBadge'), alert = $('#environmentAlert');
+  if (!environmentCurrent()) {
+    if (badge) { badge.hidden = true; badge.textContent = ''; badge.onclick = null; }
+    if (alert) { alert.hidden = true; alert.querySelector('span').textContent = ''; }
+    return;
+  }
   const summary = environmentSummary();
-  const badge = $('#environmentBadge');
   if (badge) {
     badge.hidden = false; badge.dataset.tone = summary.tone;
     badge.textContent = '环境 · ' + summary.label;
-    badge.title = '查看网络环境检测'; badge.onclick = () => showView('environment');
+    badge.setAttribute('aria-label', badge.textContent);
+    badge.title = badge.textContent + '，查看检测详情'; badge.onclick = () => showView('environment');
   }
-  const alert = $('#environmentAlert');
   const warnings = environmentState.data?.checks?.filter(c => c.level === 'warning') || [];
   if (alert) {
     alert.hidden = state.view === 'environment' || environmentStale() || !warnings.length || Boolean(environmentState.error);
@@ -41,34 +66,52 @@ function updateEnvironmentIndicators() {
 }
 function acceptEnvironment(data) {
   if (!data || typeof data.enabled !== 'boolean') throw new Error('环境检测数据无效。');
-  environmentState.data = data; environmentState.error = ''; environmentState.generation++;
+  environmentState.data = data; environmentState.error = ''; environmentState.revision++;
   updateEnvironmentIndicators();
   if (state.view === 'environment' && $('#environmentPanel')) renderEnvironment();
 }
 async function loadEnvironment(refresh = false) {
-  if (!native()) return;
+  if (!native() || !environmentCurrent()) return;
   if (refresh) return environmentAction('refresh');
-  const generation = environmentState.generation;
+  const { entry, revision } = environmentState;
   try {
     const data = await call('environment_manage', { operation: 'status' });
-    if (generation === environmentState.generation) acceptEnvironment(data);
+    if (environmentCurrent(entry) && revision === environmentState.revision) acceptEnvironment(data);
   } catch (_) {
-    environmentState.error = '无法读取环境检测结果，请重试。';
-    updateEnvironmentIndicators();
+    if (environmentCurrent(entry) && revision === environmentState.revision) {
+      environmentState.error = '无法读取环境检测结果，请重试。';
+      updateEnvironmentIndicators();
+    }
   }
 }
-async function environmentAction(operation, enabled, ips) {
-  if (!native() || environmentState.busy) return;
-  environmentState.busy = true; environmentState.error = '';
+
+async function environmentAction(operation, enabled) {
+  if (!native() || !environmentCurrent() || environmentState.busy) return;
+  const entry = environmentState.entry;
+  environmentState.busy = true;
+  environmentState.error = '';
+  updateEnvironmentIndicators();
   if (state.view === 'environment') renderEnvironment();
   try {
-    acceptEnvironment(await call('environment_manage', { operation, ...(typeof enabled === 'boolean' ? { enabled } : {}), ...(ips ? { ips } : {}) }));
+    const args = { operation };
+    if (typeof enabled === 'boolean') args.enabled = enabled;
+    if (operation === 'udp') {
+      args.ips = await collectEnvironmentUDP();
+      if (!environmentCurrent(entry)) return;
+    }
+    const data = await call('environment_manage', args);
+    if (environmentCurrent(entry)) acceptEnvironment(data);
   } catch (_) {
-    environmentState.error = '环境检测未完成，请稍后重试。上次结果仅供参考。';
+    if (environmentCurrent(entry)) {
+      environmentState.revision++;
+      environmentState.error = '环境检测未完成，请稍后重试。上次结果仅供参考。';
+    }
   } finally {
-    environmentState.busy = false;
-    updateEnvironmentIndicators();
-    if (state.view === 'environment') renderEnvironment();
+    if (environmentCurrent(entry)) {
+      environmentState.busy = false;
+      updateEnvironmentIndicators();
+      if (state.view === 'environment') renderEnvironment();
+    }
   }
 }
 let environmentDevice = null;
@@ -114,34 +157,33 @@ async function inspectEnvironmentDevice() {
   environmentDevice = device;
   if (state.view === 'environment' && $('#environmentPanel')) renderEnvironment();
 }
-async function inspectEnvironmentUDP() {
-  if (environmentState.busy || !native()) return;
-  environmentState.busy = true; renderEnvironment();
-  const ips = new Set(); let pc = null; let timer;
+async function collectEnvironmentUDP() {
+  if (typeof RTCPeerConnection !== 'function') return [];
+  const ips = new Set();
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] });
+  let timer, cancel;
   try {
-    if (typeof RTCPeerConnection === 'function') {
-      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] });
-      await new Promise(resolve => {
-        let finished = false;
-        const done = () => { if (finished) return; finished = true; clearTimeout(timer); resolve(); };
-        timer = setTimeout(done, 7000);
-        pc.onicecandidate = event => {
-          if (!event.candidate) { done(); return; }
-          const parts = event.candidate.candidate.split(/\s+/);
-          if (parts[7] === 'srflx' && parts[2]?.toLowerCase() === 'udp') ips.add(event.candidate.address || parts[4]);
-        };
-        pc.createDataChannel('environment');
-        pc.createOffer().then(offer => pc.setLocalDescription(offer)).catch(done);
-      });
-    }
-    acceptEnvironment(await call('environment_manage', { operation: 'udp', ips: [...ips].slice(0, 3) }));
-  } catch (_) { environmentState.error = 'WebRTC 检测未完成；没有结果不能视为无泄露。'; }
-  finally {
-    clearTimeout(timer); pc?.close(); environmentState.busy = false; updateEnvironmentIndicators();
-    if (state.view === 'environment') renderEnvironment();
+    await new Promise(resolve => {
+      cancel = resolve;
+      environmentState.cancelUDP = cancel;
+      timer = setTimeout(resolve, 7000);
+      pc.onicecandidate = event => {
+        if (!event.candidate) { resolve(); return; }
+        const parts = event.candidate.candidate.split(/\s+/);
+        if (parts[7] === 'srflx' && parts[2]?.toLowerCase() === 'udp') ips.add(event.candidate.address || parts[4]);
+      };
+      pc.createDataChannel('environment');
+      pc.createOffer().then(offer => pc.setLocalDescription(offer)).catch(resolve);
+    });
+    return [...ips].slice(0, 3);
+  } finally {
+    clearTimeout(timer);
+    pc.close();
+    if (environmentState.cancelUDP === cancel) environmentState.cancelUDP = null;
   }
 }
 function renderEnvironment() {
+  if (!environmentCurrent()) return;
   const focused = $('#environmentPanel')?.contains(document.activeElement) ? document.activeElement.id : null;
   const d = environmentState.data;
   const summary = environmentSummary();
@@ -171,7 +213,7 @@ function renderEnvironment() {
     ${environmentRow('WebGL 指纹', `<code>${esc(device?.webgl || '—')}</code>`)}<p class="env-card-note">当前 CSSwitch 窗口的本地摘要，不上传、不修改，也不代表 Science 的浏览器指纹。语言与时区仅展示，不据此判断账号风险。</p></section>`;
   $('#content').innerHTML = `<section id="environmentPanel" class="environment-panel">
     <div class="env-page-heading"><div><h2>Claude AI IP 风险检测</h2><p>检测出口 IP、网络属性、安全记录、DNS、UDP、设备信息与出口历史。</p></div><label class="environment-ip-toggle">隐藏 IP <input id="environmentShowIP" type="checkbox" ${hiddenIP ? 'checked' : ''}><span class="environment-switch" aria-hidden="true"></span></label></div>
-    <div class="environment-summary"><h3>${esc(summary.label)}</h3><span id="environmentUpdated"></span><div class="env-toolbar"><span class="env-manual-label">仅手动检测</span><button class="btn" id="environmentRefresh" ${disabled}>${icon('refresh-cw')}${environmentState.busy ? '检测中…' : '立即检测'}</button></div></div>
+    <div class="environment-summary"><h3>${esc(summary.label)}</h3><span id="environmentUpdated"></span><div class="env-toolbar"><label class="env-entry-setting"><input id="environmentOnEntry" type="checkbox" ${d?.enabled !== false ? 'checked' : ''} ${disabled}> 进入官方模式时检测</label><button class="btn" id="environmentRefresh" ${disabled}>${icon('refresh-cw')}${environmentState.busy ? '检测中…' : '立即检测'}</button></div></div>
     ${environmentState.error ? `<div class="environment-error" role="alert">${esc(environmentState.error)}</div>` : ''}
     ${d?.checked_at && environmentStale() ? '<p class="env-stale-note">以下为上次检测结果，当前环境状态待确认。</p>' : ''}
     ${d?.refresh_deferred_until > Date.now() / 1000 ? `<p class="env-stale-note" role="status">检测服务暂时限频，本次未重新联网；可在 ${esc(environmentTime(d.refresh_deferred_until))} 后重试。</p>` : ''}
@@ -187,12 +229,13 @@ function renderEnvironment() {
       <section class="env-card env-wide environment-history"><div class="env-card-heading"><div><h3>Claude / API 出口 IP 历史记录</h3><p>最近 24 小时 · 仅本机保存 · 最多 48 条变化记录</p></div><button class="btn" id="environmentClear" ${disabled}>清除</button></div><div class="env-history-grid">${primary?.ip ? `<div class="env-history-item current"><time>${esc(environmentTime(d?.checked_at))} <span>当前</span></time><strong>${flag} ${esc(environmentIP(primary.ip))}</strong></div>` : ''}${d?.history?.length ? d.history.slice(-8).reverse().map(h => `<div class="env-history-item"><time>${esc(environmentTime(h.at))} · ${h.endpoint === 'api' ? 'API' : '网页'}</time><strong>${environmentFlag(h.to_country)} ${esc(environmentIP(h.from))} → ${esc(environmentIP(h.to))}</strong></div>`).join('') : '<p class="subtle">暂无观察记录；不代表过去没有变化。</p>'}</div></section>
     </div>
     <details class="environment-privacy env-card"><summary>连接环境详情与提醒</summary>${(d?.checks || []).filter(c => !c.id.startsWith('is_')).map(c => environmentRow(c.title, environmentTag(({ ok:'通过', warning:'需关注', unknown:'未知', notice:'信息' })[c.level] || '未知', ({ ok:'good', warning:'warn', notice:'neutral' })[c.level] || 'unknown'), c.detail) + `<p class="env-card-note">${esc(c.detail)}</p>`).join('')}</details>
-    <details class="environment-privacy env-card"><summary>监测频率、检测范围与数据来源</summary><p>仅手动检测。打开页面展示上次结果，不在后台定时联网。切换代理后点击“立即检测”即可重新探测当前出口，不受旧的 60 秒缓存限制；服务明确限频时显示冷却状态。DNS 与 WebRTC 按需手动检测。</p><p>来源：Claude / Anthropic / Cloudflare 公开诊断、ip138.com 国内站点、Claude 官方状态页；IP 情报优先使用 Net.Coffee，失败时查询 ipapi.is。有效情报缓存 24 小时。第三方接口接收查询 IP 并可见访问来源，失败或限频显示未知。</p><p>DNS 检测向 Net.Coffee 的随机诊断域名发起系统解析；WebRTC 使用 Cloudflare STUN，观察到的公网候选可向 Net.Coffee 查询归属地。不上传账号邮箱、令牌、对话或本地设备指纹，不自动切换账号、改代理或中断任务。</p><p>探测沿用 CSSwitch 的系统 / 环境代理规则，不执行 PAC 或 SOCKS；TUN、按进程分流和 Science 已有连接可能不同。出口信息不能代表实际居住地或账号资格。官方地区名单核对于 ${esc(d?.region_verified || '2026-11-10')}，超过 180 天标记待更新。</p><p>记录位于 ~/.csswitch-next/environment。手动清除会保留必要的限频退避时间，不影响账号、会话和额度刷新设置。</p><div class="actions"><button class="btn" id="environmentRegionSource">官方支持地区 ${icon('external-link')}</button><button class="btn" id="environmentReference">参考检测网站 ${icon('external-link')}</button></div></details>
+    <details class="environment-privacy env-card"><summary>监测频率、检测范围与数据来源</summary><p>启用“进入官方模式时检测”后，切换到官方账号或启动时恢复官方账号模式会检查一次。浏览页面不会重复检测。切换代理后点击“立即检测”即可重新探测当前出口，不受旧的 60 秒缓存限制；服务明确限频时显示冷却状态。DNS 与 WebRTC 按需手动检测。</p><p>来源：Claude / Anthropic / Cloudflare 公开诊断、ip138.com 国内站点、Claude 官方状态页；IP 情报优先使用 Net.Coffee，失败时查询 ipapi.is。有效情报缓存 24 小时。第三方接口接收查询 IP 并可见访问来源，失败或限频显示未知。</p><p>DNS 检测向 Net.Coffee 的随机诊断域名发起系统解析；WebRTC 使用 Cloudflare STUN，观察到的公网候选可向 Net.Coffee 查询归属地。不上传账号邮箱、令牌、对话或本地设备指纹，不自动切换账号、改代理或中断任务。</p><p>探测沿用 CSSwitch 的系统 / 环境代理规则，不执行 PAC 或 SOCKS；TUN、按进程分流和 Science 已有连接可能不同。出口信息不能代表实际居住地或账号资格。官方地区名单核对于 ${esc(d?.region_verified || '2026-11-10')}，超过 180 天标记待更新。</p><p>记录位于 ~/.csswitch-next/environment。手动清除会保留必要的限频退避时间，不影响账号、会话和额度刷新设置。</p><div class="actions"><button class="btn" id="environmentRegionSource">官方支持地区 ${icon('external-link')}</button><button class="btn" id="environmentReference">参考检测网站 ${icon('external-link')}</button></div></details>
   </section>`;
   $('#environmentRefresh').onclick = () => environmentAction('refresh');
+  $('#environmentOnEntry').onchange = event => environmentAction('configure', event.target.checked);
   $('#environmentShowIP').onchange = e => { localStorage.setItem('csswitch-environment-show-ip', String(!e.target.checked)); renderEnvironment(); };
   $('#environmentDNS').onclick = () => environmentAction('dns');
-  $('#environmentUDP').onclick = inspectEnvironmentUDP;
+  $('#environmentUDP').onclick = () => environmentAction('udp');
   $('#environmentClear').onclick = async () => {
     if (await confirmAction('清除环境检测记录？', '将清除本机检测结果、出口变化历史和 IP 情报缓存。需要点击“立即检测”重新获取结果。')) environmentAction('clear');
   };
@@ -202,19 +245,5 @@ function renderEnvironment() {
   if (!environmentDevice && !environmentDevicePromise) environmentDevicePromise = inspectEnvironmentDevice();
   if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
 }
-async function initEnvironment() {
-  if (!native()) return;
-  if (window.__TAURI__.event?.listen) {
-    try {
-      await window.__TAURI__.event.listen('environment-updated', event => acceptEnvironment(event.payload));
-      await window.__TAURI__.event.listen('environment-error', () => {
-        environmentState.error = '环境检测暂不可用，请手动重试。';
-        updateEnvironmentIndicators();
-        if (state.view === 'environment') renderEnvironment();
-      });
-    } catch (_) { environmentState.error = '检测状态通知不可用，请手动刷新查看。'; }
-  }
-  await loadEnvironment();
-}
-// Local age display only: this timer never initiates network or quota requests.
-setInterval(() => { if (!document.hidden) updateEnvironmentIndicators(); }, 15000);
+// Only update elapsed-time labels while the official workspace is visible.
+setInterval(() => { if (!document.hidden && environmentCurrent()) updateEnvironmentIndicators(); }, 15000);

@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from subscription_store import Store, SubscriptionError
+from subscription_store import Store, SubscriptionError, model_family
 
 # Public native-client parameters verified in installed Science 0.1.72.
 CLIENT_ID = 'a135f8ff-7c18-4143-b5c4-78cf58d0ed17'
@@ -29,6 +29,8 @@ TOKEN_URL = 'https://platform.claude.com/v1/oauth/token'
 PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
 SCOPES = 'user:inference user:file_upload user:profile user:mcp_servers user:plugins'
 USER_AGENT = 'CSSwitch/0.9.1'
+GATEWAY_VERSION = '0.9.6'
+ROUTING_REVISION = 2
 
 
 def rejection_detail(exc):
@@ -165,6 +167,9 @@ class Gateway(ThreadingHTTPServer):
         self.last_account = ''
         self.last_inference = None
         self.last_failure = None
+        self.last_throttle = None
+        from subscription_usage import RecoveryUsageRefresh
+        self.recovery_usage = RecoveryUsageRefresh(store) if upstream == 'https://api.anthropic.com' else None
         # Tests inject a loopback upstream directly into this class, never via CLI.
         self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({})) if upstream.startswith('http://127.0.0.1:') else urllib.request.build_opener(NoRedirect())
         super().__init__(address, Handler)
@@ -270,9 +275,45 @@ class Gateway(ThreadingHTTPServer):
                     return saved['access_token']
                 raise SubscriptionError('账号已移除。')
 
-    def candidates(self):
+    def candidates(self, route='/v1/messages'):
         state = self.store.snapshot()
-        return state['revision'], self.store.candidate_ids(state)
+        return state['revision'], self.store.candidate_ids(state, route=route)
+
+    def attempts(self, route, body, revision, candidates):
+        for ident in candidates:
+            yield ident, None
+        if route != '/v1/messages':
+            return
+        state = self.store.snapshot()
+        if state['revision'] != revision:
+            return
+        attempted = set(candidates)
+        legacy = self.store.legacy_candidate_ids(state, exclude=attempted)
+        if not legacy:
+            return
+        try:
+            model = json.loads(body)['model']
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return
+        if not model_family(model):
+            return
+        refreshed = False
+        while True:
+            claim = self.store.claim_legacy_candidate(model, revision, exclude=attempted)
+            if claim is None:
+                if refreshed or self.recovery_usage is None:
+                    return
+                refreshed = True
+                self.recovery_usage.refresh([ident for ident in legacy if ident not in attempted])
+                continue
+            ident, probe = claim
+            attempted.add(ident)
+            try:
+                yield ident, probe
+            finally:
+                # A disconnect or truncated stream may leave upstream execution
+                # uncertain. Later requests can use fresh quota after a backoff.
+                self.store.defer_legacy_probe(ident, probe)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -295,7 +336,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def error(self, code, text):
-        self.send_json(code, {'type': 'error', 'error': {'type': 'api_error', 'message': text}})
+        kind = 'rate_limit_error' if code == 429 else 'api_error'
+        self.send_json(code, {'type': 'error', 'error': {'type': kind, 'message': text}})
 
     def login_page(self, ok, message):
         title = '账号已添加' if ok else '登录未完成'
@@ -345,9 +387,11 @@ class Handler(BaseHTTPRequestHandler):
         route = path.path[len(prefix):]
         if route == '/health' and self.command == 'GET':
             with self.server.lock:
-                return self.send_json(200, {'service': 'csswitch-subscriptions', 'version': USER_AGENT.split('/')[-1], 'pid': os.getpid(),
+                return self.send_json(200, {'service': 'csswitch-subscriptions', 'version': GATEWAY_VERSION, 'pid': os.getpid(),
+                    'routing_revision': ROUTING_REVISION,
                     'active_requests': self.server.active, 'requests': self.server.requests, 'last_account': self.server.last_account,
-                    'last_inference': self.server.last_inference, 'last_failure': self.server.last_failure})
+                    'last_inference': self.server.last_inference, 'last_failure': self.server.last_failure,
+                    'last_throttle': self.server.last_throttle})
         if route == '/login' and self.command == 'POST':
             return self.send_json(200, {'url': self.server.begin_login()})
         if route == '/shutdown' and self.command == 'POST':
@@ -403,19 +447,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self, route, body, query):
         started_at = time.time()
-        revision, candidates = self.server.candidates()
-        if not candidates:
-            return self.error(429, '没有可用订阅账号，请登录账号或等待额度恢复。')
-        last_status = 503
-        for ident in candidates:
+        revision, candidates = self.server.candidates(route)
+        last_status = None
+        for ident, probe in self.server.attempts(route, body, revision, candidates):
             try:
                 token = self.server.token(ident)
             except urllib.error.HTTPError as exc:
                 # Network failures are not evidence a refresh token was revoked.
-                self.server.store.note(ident, revision, 401 if exc.code in (400, 401) else 503, 60)
+                last_status = 401 if exc.code in (400, 401) else 503
+                self.server.store.note(ident, revision, last_status, 60, route=None, probe=probe)
+                exc.close()
                 continue
             except SubscriptionError:
-                self.server.store.note(ident, revision, 401, 60)
+                last_status = 401
+                self.server.store.note(ident, revision, 401, 60, route=None, probe=probe)
                 continue
             # Preserve the Science request body byte-for-byte, including history,
             # tool IDs/results, model names, thinking signatures and metadata.
@@ -432,11 +477,22 @@ class Handler(BaseHTTPRequestHandler):
                 # Only explicit rejections before any downstream bytes are sent
                 # may change accounts. No network-ambiguity or partial-SSE retry.
                 if exc.code in (401, 429, 503, 529):
-                    self.server.store.note(ident, revision, exc.code, retry_delay(exc.headers), access_token=token)
+                    delay = retry_delay(exc.headers)
+                    self.server.store.note(ident, revision, exc.code, delay, access_token=token, route=route, probe=probe)
+                    if exc.code in (429, 503, 529):
+                        at = time.time()
+                        with self.server.lock:
+                            self.server.last_throttle = {'http_status': exc.code, 'account_id': ident,
+                                                         'route': route, 'at': at, 'retry_at': at + delay}
                     exc.close()
                     continue
                 detail = rejection_detail(exc)
                 exc.close()
+                if probe and (exc.code in (413, 422) or (exc.code == 400 and detail['kind'] in (
+                        'request_format', 'tool_history', 'history_signature', 'context_length'))):
+                    self.server.store.note(ident, revision, exc.code, access_token=token, route=route, probe=probe)
+                elif probe and exc.code < 500:
+                    self.server.store.defer_legacy_probe(ident, probe, terminal=True)
                 with self.server.lock:
                     self.server.last_failure = {**detail, 'account_id': ident, 'at': time.time(), 'route': route}
                 return self.error(exc.code if 400 <= exc.code <= 599 else 502, detail['message'])
@@ -452,13 +508,22 @@ class Handler(BaseHTTPRequestHandler):
                     expected = response.headers.get('Content-Length')
                     if len(content) > 64 * 1024 * 1024 or (expected is not None and len(content) != int(expected)):
                         return self.error(502, '上游响应不完整；未在其他账号重放请求。')
+                    if route == '/v1/messages':
+                        try:
+                            message = json.loads(content)
+                        except (ValueError, RecursionError):
+                            message = None
+                        if (response.status != 200 or not isinstance(message, dict) or message.get('type') != 'message'
+                                or message.get('role') != 'assistant' or not isinstance(message.get('content'), list)
+                                or not message.get('stop_reason')):
+                            return self.error(502, '官方未返回完整的 Messages 回复，已保留本次会话。')
                     self.send_response(response.status)
                     self.send_header('Content-Type', content_type)
                     self.send_header('Content-Length', str(len(content)))
                     self.send_header('Cache-Control', 'no-store')
                     self.end_headers()
                     self.wfile.write(content)
-                    self.server.store.note(ident, revision, 200, access_token=token)
+                    self.server.store.note(ident, revision, 200, access_token=token, route=route, probe=probe)
                     self.server.completed(ident, revision, route, started_at)
                     return
                 # Header commitment happens once. An in-flight request owns this
@@ -469,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 self.close_connection = True
-                pending, complete = b'', False
+                pending, started, complete = b'', False, False
                 try:
                     while True:
                         chunk = response.read1(8192)
@@ -482,14 +547,20 @@ class Handler(BaseHTTPRequestHandler):
                                 if line.startswith(b'data:'):
                                     try:
                                         event = json.loads(line[5:])
-                                        complete = complete or event.get('type') == 'message_stop'
+                                        kind = event.get('type')
+                                        if kind == 'message_start':
+                                            started = True
+                                        elif kind == 'message_stop' and started:
+                                            complete = True
+                                        elif kind == 'error':
+                                            started, complete = False, False
                                     except (ValueError, AttributeError):
                                         pass
                             if len(pending) > 8 * 1024 * 1024:
                                 raise ValueError('oversized SSE event')
                         self.wfile.write(chunk)
                         self.wfile.flush()
-                    if is_sse and not complete:
+                    if is_sse and (response.status != 200 or not complete):
                         raise ValueError('incomplete SSE')
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -498,9 +569,13 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(b'\n\nevent: error\ndata: {"type":"error","error":{"type":"api_error","message":"Stream interrupted; not replayed on another account."}}\n\n')
                         self.wfile.flush()
                     return
-            self.server.store.note(ident, revision, 200, access_token=token)
+            self.server.store.note(ident, revision, 200, access_token=token, route=route, probe=probe)
             self.server.completed(ident, revision, route, started_at)
             return
+        if last_status is None:
+            message = ('模型列表暂时没有可用订阅账号，请等待该接口的限频恢复。' if route == '/v1/models' else
+                       '没有可用订阅账号，请登录账号或等待额度恢复。')
+            return self.error(429, message)
         return self.error(last_status, '订阅账号当前均不可用，请检查登录或额度；已保留本机会话。')
 
 
@@ -512,6 +587,7 @@ def main():
     gateway = store.gateway()
     server = Gateway(('127.0.0.1', gateway['port']), store)
     try:
+        store.defer_interrupted_probes()
         server.serve_forever()
     finally:
         server.server_close()

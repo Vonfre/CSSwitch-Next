@@ -34,4 +34,4 @@ npm run test:ui
 
 0.8.3 的通用界面样式位于 `src/workspace.css`，`src/ui.js` 提供上下文帮助、主题与界面字体设置，`src/settings.js` 管理分组设置页。本机 MCP 开关由 `src/mcp.js` 管理，保留与汉化设置相互独立的配置字段。辅助说明可按需查看，异常状态始终直接显示。
 
-新增的 Skills、用量和会话页面分别在 `src/skills.js`、`src/usage.js`、`src/sessions.js`。`workspace.rs` / `scripts/science-workspace.py` 处理只读历史、本地技能 / 仓库发现及 CSSwitch 设置；`mcp.rs` / `scripts/science-mcp-manage.py` 处理 Science 拥有的 MCP 和 Skills 操作。完整功能边界及测试命令见 [管理工作空间](../docs/MANAGEMENT.md)。
+Skills 和会话页面分别在 `src/skills.js` 和 `src/sessions.js`。`workspace.rs` / `scripts/science-workspace.py` 处理只读历史、本地技能 / 仓库发现及 CSSwitch 设置；`mcp.rs` / `scripts/science-mcp-manage.py` 处理 Science 拥有的 MCP 和 Skills 操作。完整功能边界及测试命令见 [管理工作空间](../docs/MANAGEMENT.md)。

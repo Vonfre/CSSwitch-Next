@@ -292,16 +292,9 @@ async function fetchModels() {
 }
 
 function renderWorkbench() {
-  const official = state.config.mode === 'official';
-  $('#content').innerHTML = `<div class="mode-line"><div class="segmented" role="group" aria-label="运行模式"><button data-mode="proxy" class="${official ? '' : 'active'}" aria-pressed="${!official}">${icon('network')}第三方模型</button><button data-mode="official" class="${official ? 'active' : ''}" aria-pressed="${official}">${icon('asterisk')}官方 Claude</button></div><span>${icon('folder-check')}共享本机对话</span></div>${official ? `<div class="official">${icon('flask-conical')}<h2>官方 Claude Science</h2><p>使用你自己的 Claude 账号与订阅登录。</p><button class="btn primary" id="officialBtn">${icon('external-link')}打开官方 Science</button></div>` : '<section id="runtimeSection"></section>'}
-    <div class="section-heading"><h2>提供商 <span class="label-count">${state.config.connections.length}</span></h2><button class="btn primary" id="addBtn">${icon('plus')}添加提供商</button></div><div class="provider-toolbar"><div class="search">${icon('search')}<input id="search" type="search" aria-label="搜索连接" placeholder="搜索提供商、模型或地址" value="${esc(state.search)}" /></div><select id="providerFilter" aria-label="筛选提供商"><option value="all">全部状态</option><option value="ready">已配置</option><option value="pending">待配置</option><option value="failed">测试失败</option></select><select id="providerSort" aria-label="排序提供商"><option value="active">当前优先</option><option value="name">名称排序</option></select></div><div class="list-heading"><span>提供商 / 地址</span><span>模型 / 协议</span><span>测试状态</span><span id="resultCount"></span></div><div id="connectionItems" class="connection-items"></div>`;
-  document.querySelectorAll('[data-mode]').forEach((b) => b.onclick = async () => {
-    if (b.dataset.mode === state.config.mode) return;
-    if (b.dataset.mode === 'official' && state.runtime.sandbox === 'green' && !await confirmAction('切换到官方模式？', '共享 Science 和网关会停止。对话记录保留，请先结束正在运行的任务。')) return;
-    action(async () => { await call('set_mode', { mode: b.dataset.mode }); await loadConfig(); await refreshRuntime(true); renderWorkbench(); notice('运行模式已切换。'); });
-  });
-  if (official) $('#officialBtn').onclick = () => action(async () => { await call('open_official'); notice('已打开官方 Claude Science。'); });
-  else renderRuntime();
+  $('#content').innerHTML = `<section id="runtimeSection" aria-label="第三方 Science 服务"></section>
+    <div class="section-heading"><h2>API 连接 <span class="label-count">${state.config.connections.length}</span></h2><button class="btn primary" id="addBtn">${icon('plus')}添加提供商</button></div><div class="provider-toolbar"><div class="search">${icon('search')}<input id="search" type="search" aria-label="搜索连接" placeholder="搜索提供商、模型或地址" value="${esc(state.search)}" /></div><select id="providerFilter" aria-label="筛选提供商"><option value="all">全部状态</option><option value="ready">已配置</option><option value="pending">待配置</option><option value="failed">测试失败</option></select><select id="providerSort" aria-label="排序提供商"><option value="active">当前优先</option><option value="name">名称排序</option></select></div><div class="list-heading"><span>提供商 / 地址</span><span>模型 / 协议</span><span>测试状态</span><span id="resultCount"></span></div><div id="connectionItems" class="connection-items"></div>`;
+  renderRuntime();
   $('#search').oninput = (e) => { state.search = e.target.value; renderList(); };
   $('#providerFilter').value = state.filter; $('#providerFilter').onchange = (e) => { state.filter = e.target.value; renderList(); };
   $('#providerSort').value = state.sort; $('#providerSort').onchange = (e) => { state.sort = e.target.value; renderList(); };

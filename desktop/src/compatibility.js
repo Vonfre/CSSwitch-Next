@@ -8,14 +8,14 @@ function compatibilityCard() {
     ${report ? `<dl class="compat-versions" aria-label="本机版本"><div><dt>当前启动版本</dt><dd>${esc(report.science_version || '未识别')}</dd></div><div><dt>应用包版本</dt><dd>${esc(report.bundle_version || '未识别')}</dd></div><div><dt>运行资源版本</dt><dd>${esc(report.runtime_version || '未识别')}</dd></div></dl>${issues.length ? `<div class="compat-issues">${issues.map(c => `<div><strong>${esc(c.label)}</strong><p>${esc(c.detail)} ${esc(c.action)}</p></div>`).join('')}</div>` : ''}
       <details class="compat-details" ${state.compatibilityExpanded ? 'open' : ''}><summary>查看检查详情 ${icon('chevron-right')}</summary><div class="compat-facts"><span>连接器资源 <strong>${esc(report.available_profiles)} / ${esc(report.total_profiles)}</strong></span></div>
       <dl class="compat-checks">${report.checks.map(c => `<div class="compat-check" data-status="${esc(c.status)}"><dt>${icon(c.status === 'pass' ? 'check' : c.status === 'error' ? 'circle-x' : c.status === 'warning' ? 'triangle-alert' : 'info')}${esc(c.label)}</dt><dd>${esc(c.detail)}${c.action ? help(c.label, c.action) : ''}</dd></div>`).join('')}</dl>
-      <details class="compat-paths"><summary>本机路径</summary><code>${esc(report.binary)}</code><code>${esc(report.runtime_path || '未找到运行资源')}</code></details><div class="compat-detail-footer"><button class="text-btn" id="compatibilityMcp">查看 MCP 状态</button><span>检查于 ${esc(new Date(report.checked_at).toLocaleString('zh-CN'))}</span>${help('检查报告', '导出报告包含版本和检查结果，不含密钥、对话和本机路径，不会自动上传。')}</div></details>` : `<p class="inline-warning">${esc(state.diagnostics?.compatibility_error || '请在桌面应用中检查本机环境。')}</p>`}`;
+      <details class="compat-paths"><summary>本机路径</summary><code>${esc(report.binary)}</code><code>${esc(report.runtime_path || '未找到运行资源')}</code></details><div class="compat-detail-footer">${state.config.mode === 'official' ? '' : '<button class="text-btn" id="compatibilityMcp">查看 MCP 状态</button>'}<span>检查于 ${esc(new Date(report.checked_at).toLocaleString('zh-CN'))}</span>${help('检查报告', '导出报告包含版本和检查结果，不含密钥、对话和本机路径，不会自动上传。')}</div></details>` : `<p class="inline-warning">${esc(state.diagnostics?.compatibility_error || '请在桌面应用中检查本机环境。')}</p>`}`;
 }
 
 function bindCompatibility() {
   $('#checkCompatibility').onclick = () => action(async () => {
     notice('正在检查 Science 版本和本机资源…');
-    state.diagnostics = await call('diagnostics');
-    renderSettings();
+    await loadDiagnostics();
+    renderSettingsDiagnostics();
     notice(state.diagnostics.compatibility ? '本机兼容性检查完成。' : state.diagnostics.compatibility_error || '检查未完成，请重试。', !state.diagnostics.compatibility);
   });
   const report = state.diagnostics?.compatibility;
@@ -27,7 +27,7 @@ function bindCompatibility() {
       checked_at, science_version, bundle_version, runtime_version, available_profiles, total_profiles, status, checks }, null, 2), 'application/json');
     notice('已导出版本和检查结果。');
   };
-  $('#compatibilityMcp').onclick = () => showView('mcp');
+  if ($('#compatibilityMcp')) $('#compatibilityMcp').onclick = () => showView('mcp');
 }
 
 async function launchScience(openOnly = false) {
@@ -65,6 +65,15 @@ async function launchScience(openOnly = false) {
   }
 }
 
+let diagnosticsRead = null;
+function loadDiagnostics() {
+  if (!diagnosticsRead) {
+    diagnosticsRead = call('diagnostics').then(result => { state.diagnostics = result; })
+      .finally(() => { diagnosticsRead = null; });
+  }
+  return diagnosticsRead;
+}
+
 // Re-read local versions after Science may have updated while this window was away.
 let compatibilityRefreshPending = false;
 let lastCompatibilityRefresh = 0;
@@ -73,11 +82,8 @@ async function refreshCompatibilityOnReturn() {
   compatibilityRefreshPending = true;
   lastCompatibilityRefresh = Date.now();
   try {
-    const diagnostics = await call('diagnostics');
-    if (state.view !== 'settings' || state.busy) return;
-    state.diagnostics = diagnostics;
-    $('#compatibilityCard').innerHTML = compatibilityCard();
-    bindCompatibility(); icons();
+    await loadDiagnostics();
+    if (state.view === 'settings' && !state.busy) renderSettingsDiagnostics();
   } catch {
     // Keep the last report and its timestamp; manual recheck remains available.
   } finally { compatibilityRefreshPending = false; }
